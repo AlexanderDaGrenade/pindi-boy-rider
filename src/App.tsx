@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
 import PhaserGame from './PhaserGame'
 import { useGameStore } from './store/gameStore'
@@ -14,6 +14,9 @@ import { GameOver } from './ui/GameOver'
 import { NakaPopup } from './ui/NakaPopup'
 import { EventBus } from './EventBus'
 import { hornSystem } from './game/systems/HornSystem'
+
+// Three.js is only downloaded when someone starts the 3D test ride
+const ThreeGame = lazy(() => import('./three/ThreeGame').then((m) => ({ default: m.ThreeGame })))
 
 function useNativeLifecycle() {
   useEffect(() => {
@@ -82,6 +85,7 @@ function useTiltControls() {
 export default function App() {
   const screen = useGameStore((s) => s.screen)
   const playId = useGameStore((s) => s.playId)
+  const renderMode = useGameStore((s) => s.renderMode)
   const [meme, setMeme] = useState<string | null>(null)
   useNativeLifecycle()
   useTiltControls()
@@ -120,7 +124,13 @@ export default function App() {
 
       {showGame && (
         <div className="game-layer">
-          <PhaserGame key={playId} />
+          {renderMode === '3d' ? (
+            <Suspense fallback={null}>
+              <ThreeGame key={playId} />
+            </Suspense>
+          ) : (
+            <PhaserGame key={playId} />
+          )}
           {(screen === 'playing' || screen === 'naka') && (
             <>
               <HUD />

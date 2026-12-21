@@ -6,8 +6,9 @@ export function MainMenu() {
   const bestScore = useGameStore((s) => s.bestScore)
   const totalCoins = useGameStore((s) => s.totalCoins)
 
-  const play = () => {
+  const play = (mode: '2d' | '3d' = '2d') => {
     hornSystem.unlock()
+    useGameStore.getState().setRenderMode(mode)
     useGameStore.getState().resetRun()
     useGameStore.getState().bumpPlayId()
     setScreen('playing')
@@ -23,8 +24,11 @@ export function MainMenu() {
         <span>Rs. {totalCoins}</span>
       </div>
       <div className="menu-actions">
-        <button type="button" className="btn primary" onClick={play}>
+        <button type="button" className="btn primary" onClick={() => play('2d')}>
           PLAY
+        </button>
+        <button type="button" className="btn" onClick={() => play('3d')}>
+          3D TEST RIDE (beta)
         </button>
         <button type="button" className="btn" onClick={() => setScreen('garage')}>
           GARAGE

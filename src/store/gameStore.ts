@@ -71,6 +71,10 @@ type GameStore = {
   /** Bump to force PhaserGame remount between runs */
   playId: number
   bumpPlayId: () => void
+
+  /** '3d' = Three.js prototype renderer (not persisted) */
+  renderMode: '2d' | '3d'
+  setRenderMode: (m: '2d' | '3d') => void
 }
 
 const defaultRun = (): RunStats => ({
@@ -157,6 +161,8 @@ export const useGameStore = create<GameStore>()(
 
       playId: 0,
       bumpPlayId: () => set((s) => ({ playId: s.playId + 1 })),
+      renderMode: '2d',
+      setRenderMode: (renderMode) => set({ renderMode }),
     }),
     {
       name: 'pindi-boy-rider',

@@ -38,6 +38,7 @@ import { hapticHeavy, hapticLight, hapticMedium, hapticNotify } from '../systems
 import { tex } from '../systems/PlaceholderArt'
 import { FpsRoad } from '../systems/FpsRoad'
 import { FPS, project, laneWorldX } from '../systems/FpsProjection'
+import { nearHeightFor } from '../config/spriteSizes'
 
 type Controls = { left: boolean; right: boolean; brake: boolean; horn: boolean }
 
@@ -57,6 +58,8 @@ type WorldSprite = Phaser.GameObjects.Sprite & {
   bubble?: Phaser.GameObjects.Text
   artLabel?: Phaser.GameObjects.Text
   baseW?: number
+  /** Screen height (px) at perspective factor 1 */
+  nearH: number
 }
 
 /**
@@ -66,6 +69,8 @@ type WorldSprite = Phaser.GameObjects.Sprite & {
 export class GameScene extends Phaser.Scene {
   private road!: FpsRoad
   private cockpit!: Phaser.GameObjects.Image
+  private cockpitIsArt = false
+  private brakeGlowIsArt = false
   private brakeGlow!: Phaser.GameObjects.Image
   private entities: WorldSprite[] = []
   private police: WorldSprite | null = null
@@ -163,13 +168,22 @@ export class GameScene extends Phaser.Scene {
       .image(GAME_WIDTH / 2, GAME_HEIGHT - 90, tex(this, 'cockpit', 'ph_cockpit'))
       .setDepth(50)
       .setOrigin(0.5, 0.5)
-    const bike = BIKES[useGameStore.getState().selectedBike]
-    this.cockpit.setTint(bike.color)
+    this.cockpitIsArt = this.cockpit.texture.key === 'cockpit'
+    if (!this.cockpitIsArt) {
+      this.cockpit.setTint(BIKES[useGameStore.getState().selectedBike].color)
+    }
 
+    // Real brake_glow.png is a full overlay matching the cockpit art
+    this.brakeGlowIsArt = this.cockpitIsArt && this.textures.exists('brake_glow')
     this.brakeGlow = this.add
-      .image(270, GAME_HEIGHT - 148, 'ph_brake_glow')
+      .image(
+        this.brakeGlowIsArt ? this.cockpit.x : 270,
+        this.brakeGlowIsArt ? this.cockpit.y : GAME_HEIGHT - 148,
+        this.brakeGlowIsArt ? 'brake_glow' : 'ph_brake_glow',
+      )
       .setDepth(51)
       .setAlpha(0)
+    if (this.brakeGlowIsArt) this.brakeGlow.setBlendMode(Phaser.BlendModes.ADD)
 
     this.mirrorFlashL = this.add
       .rectangle(38, GAME_HEIGHT - 155, 36, 28, 0xff0000, 0)
@@ -241,21 +255,38 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    EventBus.on('controls', (c: Controls) => {
-      this.touchControls = c
-    })
-    EventBus.on('horn-press', () => this.doHorn())
-    EventBus.on('pause-request', () => this.setPaused(true))
-    EventBus.on('resume-request', () => this.setPaused(false))
-    EventBus.on('naka-decision', (d: { choice: 'papers' | 'chai' | 'run' }) => {
-      this.resolveNaka(d.choice)
-    })
+    // Listeners are bound to this scene and removed on shutdown/destroy, so a
+    // restarted run (or a game torn down by React) never leaves stale handlers
+    // pointing at a dead scene.
+    EventBus.on('controls', this.onControls, this)
+    EventBus.on('horn-press', this.doHorn, this)
+    EventBus.on('pause-request', this.onPauseRequest, this)
+    EventBus.on('resume-request', this.onResumeRequest, this)
+    EventBus.on('naka-decision', this.onNakaDecision, this)
+  }
+
+  private onControls(c: Controls) {
+    this.touchControls = c
+  }
+
+  private onPauseRequest() {
+    this.setPaused(true)
+  }
+
+  private onResumeRequest() {
+    this.setPaused(false)
+  }
+
+  private onNakaDecision(d: { choice: 'papers' | 'chai' | 'run' }) {
+    this.resolveNaka(d.choice)
   }
 
   private bindEvents() {
     this.input.once('pointerdown', () => hornSystem.unlock())
-    this.game.events.on('blur', () => this.setPaused(true))
-    this.game.events.on('hidden', () => this.setPaused(true))
+    this.game.events.on('blur', this.onPauseRequest, this)
+    this.game.events.on('hidden', this.onPauseRequest, this)
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this)
+    this.events.once(Phaser.Scenes.Events.DESTROY, this.shutdown, this)
   }
 
   setPaused(v: boolean) {
@@ -358,11 +389,17 @@ export class GameScene extends Phaser.Scene {
     this.cockpit.x = GAME_WIDTH / 2 + this.playerX * -8
 
     this.brakeGlow.setAlpha(this.controls.brake ? 1 : 0)
-    this.brakeGlow.x = this.cockpit.x + 90
+    if (this.brakeGlowIsArt) {
+      this.brakeGlow.setPosition(this.cockpit.x, this.cockpit.y)
+    } else {
+      this.brakeGlow.x = this.cockpit.x + 90
+    }
     this.brakeGlow.angle = this.cockpit.angle
 
     if (this.time.now < this.turboUntil) {
-      this.cockpit.setTint(0xffd700)
+      this.cockpit.setTint(0xffe680)
+    } else if (this.cockpitIsArt) {
+      this.cockpit.clearTint()
     } else {
       this.cockpit.setTint(BIKES[useGameStore.getState().selectedBike].color)
     }
@@ -418,7 +455,7 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    if (Math.random() < 0.015) this.spawnRoadside()
+    if (Math.random() < 0.6 * dt) this.spawnRoadside()
 
     if (!this.nakaActive && !this.chasing && this.time.now >= this.nextNakaAt) {
       this.spawnNaka()
@@ -446,6 +483,9 @@ export class GameScene extends Phaser.Scene {
     const s = this.add.sprite(0, 0, key) as WorldSprite
     s.worldX = worldX
     s.worldZ = worldZ
+    // Anchor at the bottom so sprites sit on the road surface
+    s.setOrigin(0.5, 1)
+    s.nearH = nearHeightFor(key)
     s.setDepth(10)
     s.baseW = s.width
     this.entities.push(s)
@@ -456,19 +496,24 @@ export class GameScene extends Phaser.Scene {
   private applyProjection(s: WorldSprite) {
     const p = project(s.worldX, s.worldZ, this.playerX)
     s.setPosition(p.x, p.y)
-    s.setScale(p.scale)
+    // Size from the sprite's on-road height, not the PNG's pixel size
+    const h = Math.max(0.5, s.nearH * p.scale)
+    s.setScale(h / s.frame.height)
     s.setVisible(p.onScreen && s.worldZ > 0.5)
-    // Closer = higher depth (draw in front)
-    s.setDepth(10 + Math.floor((FPS.maxZ - s.worldZ) / 2))
+    // Closer = higher depth (draw in front). Kept in 10–38 so the
+    // load-shedding overlay (40) and cockpit (50) always stay on top.
+    s.setDepth(10 + Math.floor(((FPS.maxZ - s.worldZ) / FPS.maxZ) * 28))
     if (s.bubble) {
-      s.bubble.setPosition(p.x, p.y - 40 * p.scale)
-      s.bubble.setScale(Math.min(1.2, p.scale * 1.5))
+      s.bubble.setPosition(p.x, p.y - s.displayHeight - 4)
+      s.bubble.setScale(Phaser.Math.Clamp(p.scale * 1.4, 0.4, 1.2))
       s.bubble.setDepth(s.depth + 1)
+      s.bubble.setVisible(s.visible)
     }
     if (s.artLabel) {
-      s.artLabel.setPosition(p.x, p.y + 20 * p.scale)
-      s.artLabel.setScale(Math.min(1, p.scale))
+      s.artLabel.setPosition(p.x, p.y - s.displayHeight * 0.35)
+      s.artLabel.setScale(Phaser.Math.Clamp(p.scale * 1.3, 0.3, 1))
       s.artLabel.setDepth(s.depth + 1)
+      s.artLabel.setVisible(s.visible)
     }
   }
 
@@ -492,7 +537,7 @@ export class GameScene extends Phaser.Scene {
     npc.reacting = false
 
     if (type === 'mehran' || type === 'wagon') {
-      const tints = [0xffffff, 0xffcccc, 0xccffcc, 0xccccff, 0xffeecc, 0x222222]
+      const tints = [0xffffff, 0xffcccc, 0xccffcc, 0xccccff, 0xffeecc, 0xdddddd]
       npc.setTint(pick(tints))
     }
     if (type === 'truck') {
@@ -559,12 +604,16 @@ export class GameScene extends Phaser.Scene {
       { real: 'pole', ph: 'ph_pole' },
     ]
     const p = pick(props)
-    const wx = left ? -1.6 : 1.6
-    this.makeWorldSprite(tex(this, p.real, p.ph), wx, FPS.maxZ * 0.9)
+    const prop = this.makeWorldSprite(tex(this, p.real, p.ph), 0, FPS.maxZ * 0.9)
+    // Push the prop off the asphalt by its own half-width so shops sit beside the road
+    const halfPx = (prop.nearH * (prop.frame.width / prop.frame.height)) / 2
+    const halfWorld = (halfPx / (GAME_WIDTH * 0.46)) * FPS.roadHalfWidth
+    prop.worldX = (left ? -1 : 1) * (FPS.roadHalfWidth + 0.08 + halfWorld)
+    this.applyProjection(prop)
   }
 
   private updateEntities(dt: number) {
-    const approach = (this.scrollSpeed / 40) * dt
+    const approach = (this.scrollSpeed / DIFFICULTY.approachDivisor) * dt
     const still: WorldSprite[] = []
 
     for (const s of this.entities) {
@@ -870,7 +919,7 @@ export class GameScene extends Phaser.Scene {
     // Use as naka marker — remove from normal entity list handling
     this.entities = this.entities.filter((e) => e !== barrier)
     this.naka = barrier
-    this.naka.setTint(0xffcc00)
+    if (this.naka.texture.key !== 'naka_barrier') this.naka.setTint(0xffcc00)
   }
 
   private hitNaka() {
@@ -943,7 +992,13 @@ export class GameScene extends Phaser.Scene {
     const closeRate = crowded > 4 ? 8 : 18
     this.police.worldZ -= closeRate * dt
     this.police.worldX = Phaser.Math.Linear(this.police.worldX, this.playerX, 0.05)
-    this.police.setTint(Math.floor(this.time.now / 150) % 2 === 0 ? 0xff0000 : 0x0066ff)
+    // Siren flash: strong on the placeholder, a light wash on the real art
+    const sirenRed = Math.floor(this.time.now / 150) % 2 === 0
+    if (this.police.texture.key === 'police_bike') {
+      this.police.setTint(sirenRed ? 0xffb3b3 : 0xb3c6ff)
+    } else {
+      this.police.setTint(sirenRed ? 0xff0000 : 0x0066ff)
+    }
     this.applyProjection(this.police)
 
     if (Math.random() < 0.02) {
@@ -1078,10 +1133,14 @@ export class GameScene extends Phaser.Scene {
   }
 
   shutdown() {
-    EventBus.off('controls')
-    EventBus.off('horn-press')
-    EventBus.off('pause-request')
-    EventBus.off('resume-request')
-    EventBus.off('naka-decision')
+    EventBus.off('controls', this.onControls, this)
+    EventBus.off('horn-press', this.doHorn, this)
+    EventBus.off('pause-request', this.onPauseRequest, this)
+    EventBus.off('resume-request', this.onResumeRequest, this)
+    EventBus.off('naka-decision', this.onNakaDecision, this)
+    this.game?.events.off('blur', this.onPauseRequest, this)
+    this.game?.events.off('hidden', this.onPauseRequest, this)
+    this.events.off(Phaser.Scenes.Events.SHUTDOWN, this.shutdown, this)
+    this.events.off(Phaser.Scenes.Events.DESTROY, this.shutdown, this)
   }
 }

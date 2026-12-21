@@ -7,6 +7,8 @@ export const DIFFICULTY = {
   maxSpeed: 520,
   /** Speed gain per second of survival */
   speedRampPerSec: 4.5,
+  /** World approach speed = scroll speed / this (lower = traffic reaches you faster) */
+  approachDivisor: 10,
   /** Brake slows to this fraction of current speed while held */
   brakeFactor: 0.45,
   /** Brake lerp rate */

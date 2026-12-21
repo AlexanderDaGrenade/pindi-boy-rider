@@ -1,5 +1,5 @@
 import type Phaser from 'phaser'
-import { GAME_WIDTH } from '../config/gameConfig'
+import { GAME_HEIGHT, GAME_WIDTH } from '../config/gameConfig'
 import { FPS, roadHalfPx, yForZ } from './FpsProjection'
 
 /**
@@ -83,6 +83,15 @@ export class FpsRoad {
         g.fillTriangle(cx - dw, y2, cx + dw, y1, cx - dw, y1)
       }
     }
+
+    // Road continues under the cockpit down to the bottom of the screen
+    const yb = FPS.roadBottomY
+    const wb = roadHalfPx(0)
+    const cxb = GAME_WIDTH / 2
+    g.fillStyle(0x40916c, 1)
+    g.fillRect(0, yb, GAME_WIDTH, GAME_HEIGHT - yb)
+    g.fillStyle(0x2b2d42, 1)
+    g.fillRect(cxb - wb * 1.15, yb, wb * 2.3, GAME_HEIGHT - yb)
   }
 
   setLoadShedding(dark: boolean) {

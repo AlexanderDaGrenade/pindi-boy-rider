@@ -22,10 +22,11 @@ export class PreloadScene extends Phaser.Scene {
       })
       .setOrigin(0.5)
 
+    const availableAudio = (this.registry.get('availableAudio') as string[] | undefined) ?? []
     for (const asset of ASSET_MANIFEST) {
       if (asset.type === 'image') {
         this.load.image(asset.key, `/${asset.path}`)
-      } else if (asset.type === 'audio') {
+      } else if (asset.type === 'audio' && availableAudio.includes(asset.key)) {
         this.load.audio(asset.key, `/${asset.path}`)
       }
     }

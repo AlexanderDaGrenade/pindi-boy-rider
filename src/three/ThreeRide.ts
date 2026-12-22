@@ -1,188 +1,208 @@
 import * as THREE from 'three'
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { EventBus } from '../EventBus'
 import { useGameStore } from '../store/gameStore'
 import { hornSystem } from '../game/systems/HornSystem'
-import { hapticHeavy, hapticLight } from '../game/systems/Haptics'
+import { hapticHeavy, hapticLight, hapticMedium, hapticNotify } from '../game/systems/Haptics'
 import { DIFFICULTY } from '../game/config/difficulty'
+import { BIKES } from '../game/data/bikes'
+import {
+  CHALAN,
+  CHASE_ESCAPE,
+  EID_MODE,
+  GAME_OVER_LINES,
+  HELMET_PASS,
+  HORN_ADDICT,
+  HORN_REACT_BACK,
+  HORN_REACT_MOVE,
+  LOAD_SHEDDING,
+  NAKA_BANNER,
+  NEAR_MISS,
+  ONE_WHEEL,
+  PETROL_PRICE,
+  POLICE_CATCH,
+  POYON_GUM,
+  POYON_OIL,
+  RARE_POPUPS,
+  localize,
+  type MemeLine,
+} from '../game/data/memes'
+import { findWheels, loadModels, ownMaterials, type ModelLibrary, type ModelName } from './models3d'
+import { LANES, ROAD_HALF, World3D } from './world3d'
+import { Overlay3D } from './overlay3d'
 
 /**
- * 3D test ride: real Blender models (glTF) on a Three.js road, seen from the
- * rider's eyes. Wheels spin, rickshaws sway, cars bob on their springs, the
- * handlebars turn and the bike leans. The React HUD and touch controls are
- * reused unchanged; this just feeds the same store/EventBus as the 2D game.
+ * The 3D ride: Blender models (glTF) on a Three.js road, seen from the
+ * rider's eyes. Same rules as the 2D GameScene — traffic with personalities,
+ * horn reactions, pickups, hazards, naka + police chase, load shedding and
+ * Eid goats — fed into the same React HUD, store and EventBus.
+ *
+ * Coordinates: the bike sits at z = 0 and the world streams toward +z.
+ * Anything ahead has a negative z. Units are metres and seconds.
  */
 
 type Controls = { left: boolean; right: boolean; brake: boolean; horn: boolean }
 
-type VehicleKind = 'car_mehran' | 'rickshaw' | 'truck'
+type NpcType =
+  | 'mehran'
+  | 'rickshaw'
+  | 'truck'
+  | 'wagon'
+  | 'donkey'
+  | 'wrongway'
+  | 'onewheel'
+  | 'doodh'
+  | 'goat'
+type HazardType = 'speedbreaker' | 'pothole' | 'gutter' | 'puddle'
+type PickupType = 'coin' | 'fuel' | 'poyon' | 'helmet'
 
-type Vehicle = {
-  kind: VehicleKind
+type NpcDef = {
+  model: ModelName
+  weight: number
+  eidBoost?: number
+  /** Own forward speed range, m/s (negative = coming at you) */
+  speed: [number, number]
+  scale: number
+  wheelR: number
+  ignoresHorn: boolean
+  alwaysHonkBack: boolean
+}
+
+const NPC: Record<NpcType, NpcDef> = {
+  mehran: { model: 'car_mehran', weight: 22, speed: [7, 11], scale: 1, wheelR: 0.27, ignoresHorn: false, alwaysHonkBack: false },
+  rickshaw: { model: 'rickshaw', weight: 18, speed: [5, 7.5], scale: 1, wheelR: 0.25, ignoresHorn: false, alwaysHonkBack: false },
+  // Source truck is 3.4 m wide; a Bedford is ~2.5 m and must fit a lane
+  truck: { model: 'truck', weight: 10, speed: [6, 8.5], scale: 0.75, wheelR: 0.5, ignoresHorn: false, alwaysHonkBack: true },
+  wagon: { model: 'wagon', weight: 12, speed: [7, 10], scale: 0.9, wheelR: 0.32, ignoresHorn: false, alwaysHonkBack: false },
+  donkey: { model: 'donkey_cart', weight: 8, speed: [2, 3.5], scale: 0.9, wheelR: 0.29, ignoresHorn: true, alwaysHonkBack: false },
+  wrongway: { model: 'wrong_way_bike', weight: 5, speed: [-9, -6], scale: 1, wheelR: 0.3, ignoresHorn: false, alwaysHonkBack: false },
+  onewheel: { model: 'one_wheel_boy', weight: 7, speed: [9, 12], scale: 1, wheelR: 0.3, ignoresHorn: false, alwaysHonkBack: false },
+  doodh: { model: 'doodh_wala', weight: 8, speed: [6, 8.5], scale: 1, wheelR: 0.3, ignoresHorn: false, alwaysHonkBack: false },
+  goat: { model: 'bakra', weight: 5, eidBoost: 25, speed: [0, 0], scale: 1, wheelR: 1, ignoresHorn: true, alwaysHonkBack: false },
+}
+
+const HAZARD_MODEL: Record<HazardType, { model: ModelName; scale: THREE.Vector3Tuple }> = {
+  // Speedbreaker spans the whole carriageway
+  speedbreaker: { model: 'speed_breaker', scale: [2, 1, 0.6] },
+  pothole: { model: 'pothole', scale: [0.55, 1, 0.55] },
+  gutter: { model: 'open_gutter', scale: [0.6, 1, 0.6] },
+  puddle: { model: 'puddle', scale: [0.5, 0.4, 0.6] },
+}
+
+const PICKUP_MODEL: Record<PickupType, { model: ModelName; scale: number; y: number }> = {
+  coin: { model: 'coin', scale: 0.45, y: 0.55 },
+  fuel: { model: 'fuel', scale: 0.4, y: 0.25 },
+  poyon: { model: 'poyon_oil', scale: 0.6, y: 0.3 },
+  helmet: { model: 'helmet', scale: 0.55, y: 0.6 },
+}
+
+type Entity = {
+  cat: 'npc' | 'hazard' | 'pickup'
+  type: NpcType | HazardType | PickupType
   root: THREE.Object3D
   body: THREE.Object3D | null
   wheels: { obj: THREE.Object3D; radius: number }[]
+  parts: Record<string, THREE.Object3D>
+  halfW: number
+  halfL: number
+  active: boolean
+  // npc state
   lane: number
   targetX: number
-  speed: number // m/s, same direction as the player
+  speed: number
+  baseSpeed: number
   phase: number
-  halfWidth: number
-  halfLength: number
-  active: boolean
+  stopTimer: number
+  reacting: number
+  nearMissDone: boolean
+  crossDir: number
+  bubble: string | null
+  bubbleUntil: number
 }
 
-const MODEL_URL = (name: string) => `/assets/models/${name}.glb`
-
-/** Lane centers in metres (two lanes each side of the dashes, all one-way for now) */
-const LANES = [-2.7, -0.9, 0.9, 2.7]
-const ROAD_HALF = 3.8
-const SPAWN_Z = -140
-const DESPAWN_Z = 12
+const SPAWN_Z = -150
+const DESPAWN_Z = 14
 const PLAYER_HALF_WIDTH = 0.35
 const PLAYER_X_LIMIT = 3.3
-
-const VEHICLE_INFO: Record<
-  VehicleKind,
-  { speed: [number, number]; weight: number; wheelR: number; scale: number }
-> = {
-  car_mehran: { speed: [7, 11], weight: 5, wheelR: 0.27, scale: 1 },
-  rickshaw: { speed: [5, 7.5], weight: 5, wheelR: 0.25, scale: 1 },
-  // Source truck is 3.4 m wide; a Bedford is ~2.5 m and must fit a lane
-  truck: { speed: [6, 8.5], weight: 2, wheelR: 0.5, scale: 0.75 },
-}
-
-/** Cheaper material for mid-range phones; keeps colour, texture and glow. */
-function toLambert(mat: THREE.Material): THREE.Material {
-  const m = mat as THREE.MeshStandardMaterial
-  const out = new THREE.MeshLambertMaterial({
-    color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
-    map: m.map ?? null,
-    emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0),
-    emissiveMap: m.emissiveMap ?? null,
-    emissiveIntensity: m.emissiveIntensity ?? 1,
-    vertexColors: m.vertexColors,
-    transparent: m.transparent,
-    opacity: m.opacity,
-    side: m.side,
-  })
-  out.name = m.name
-  // Glass/mirrors read better with a little shine fake: lift colour slightly
-  if (/glass|mirror/i.test(m.name)) out.color.lerp(new THREE.Color(0xbfdcff), 0.35)
-  return out
-}
-
-function prepModel(scene: THREE.Object3D) {
-  const cache = new Map<THREE.Material, THREE.Material>()
-  scene.traverse((o) => {
-    const mesh = o as THREE.Mesh
-    if (!mesh.isMesh) return
-    const swap = (mat: THREE.Material) => {
-      let c = cache.get(mat)
-      if (!c) {
-        c = toLambert(mat)
-        cache.set(mat, c)
-      }
-      return c
-    }
-    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material)
-    mesh.castShadow = false
-    mesh.receiveShadow = false
-  })
-}
-
-function makeRoadTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas')
-  c.width = 256
-  c.height = 512
-  const g = c.getContext('2d')!
-  g.fillStyle = '#34363f'
-  g.fillRect(0, 0, 256, 512)
-  // grit
-  for (let i = 0; i < 2500; i++) {
-    const v = 40 + Math.random() * 30
-    g.fillStyle = `rgb(${v},${v},${v + 6})`
-    g.fillRect(Math.random() * 256, Math.random() * 512, 2, 2)
-  }
-  // edge lines
-  g.fillStyle = '#e9e9e9'
-  g.fillRect(6, 0, 6, 512)
-  g.fillRect(244, 0, 6, 512)
-  // centre dashes (yellow) and lane dashes (white)
-  g.fillStyle = '#f2d14b'
-  g.fillRect(125, 0, 6, 256)
-  g.fillStyle = '#dcdcdc'
-  g.fillRect(64, 300, 4, 160)
-  g.fillRect(188, 300, 4, 160)
-  const t = new THREE.CanvasTexture(c)
-  t.wrapS = THREE.ClampToEdgeWrapping
-  t.wrapT = THREE.RepeatWrapping
-  t.repeat.set(1, 40)
-  t.anisotropy = 4
-  t.colorSpace = THREE.SRGBColorSpace
-  return t
-}
-
-function makeGrassTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas')
-  c.width = 128
-  c.height = 128
-  const g = c.getContext('2d')!
-  g.fillStyle = '#5b8f3a'
-  g.fillRect(0, 0, 128, 128)
-  for (let i = 0; i < 900; i++) {
-    const v = Math.random()
-    g.fillStyle = v < 0.5 ? '#4d7d31' : v < 0.8 ? '#6a9e45' : '#8a7a4a'
-    g.fillRect(Math.random() * 128, Math.random() * 128, 2, 3)
-  }
-  const t = new THREE.CanvasTexture(c)
-  t.wrapS = THREE.RepeatWrapping
-  t.wrapT = THREE.RepeatWrapping
-  t.repeat.set(12, 60)
-  t.colorSpace = THREE.SRGBColorSpace
-  return t
-}
+/** 2D tuning is in px/s; this maps its base speed (220) to ~14 m/s (50 km/h) */
+const BASE_SPEED = 14
+const MAX_EXTRA_SPEED = 12
 
 function pick<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)]!
 }
+function rand(a: number, b: number) {
+  return a + Math.random() * (b - a)
+}
 
 export class ThreeRide {
+  private host: HTMLElement
   private renderer: THREE.WebGLRenderer
   private scene = new THREE.Scene()
   private camera: THREE.PerspectiveCamera
-  private bike = new THREE.Group() // moves sideways, leans
+  private bike = new THREE.Group()
+  private cockpit: THREE.Object3D | null = null
   private steer: THREE.Object3D | null = null
-  private roadTex = makeRoadTexture()
-  private grassTex = makeGrassTexture()
-  private templates = new Map<string, THREE.Object3D>()
-  private vehicles: Vehicle[] = []
-  private props: THREE.Object3D[] = []
+  private world: World3D
+  private overlay: Overlay3D
+  private lib: ModelLibrary = new Map()
+  private pools = new Map<string, Entity[]>()
+  private entities: Entity[] = []
   private raf = 0
   private last = 0
   private running = false
   private paused = false
   private gameOver = false
 
-  // Run state
-  private speed = 14 // m/s
-  private playerX = LANES[1]!
+  // Player
+  private speed = BASE_SPEED
+  private playerX: number = LANES[1]
   private lean = 0
+  private bump = 0 // vertical jolt (speedbreaker)
+  private jolt = 0 // roll jolt (pothole)
+  private shake = 0
   private distance = 0
   private score = 0
+  private bonus = 0
+  private runCoins = 0
   private fuel = DIFFICULTY.maxFuel
   private dents = DIFFICULTY.maxDents
+  private hasHelmet = false
+  private now = 0
   private invulnUntil = 0
-  private spawnAcc = 0
+  private turboUntil = 0
+  private milkSlowUntil = 0
+  private stallUntil = 0
+  private nearMissCd = 0
+
+  // Spawning & events
   private elapsed = 0
+  private spawnAcc = 0
+  private coinAcc = 0
+  private hazAcc = 0
+  private pupAcc = 0
   private hudAcc = 0
+  private eidUntil = 0
+  private nextEidAt = DIFFICULTY.eidModeIntervalMs
+  private loadShedUntil = 0
+  private wrongWayWarnUntil = 0
+
+  // Naka & chase
+  private nextNakaAt = 0
+  private naka: {
+    group: THREE.Group
+    arm: THREE.Object3D | null
+    state: 'approach' | 'stopping' | 'waiting' | 'open' | 'smashed'
+    armTarget: number
+  } | null = null
+  private chasing = false
+  private chaseUntil = 0
+  private police: Entity | null = null
+  private policeMats: THREE.MeshLambertMaterial[] = []
+
+  // Input
   private touch: Controls = { left: false, right: false, brake: false, horn: false }
   private keys = new Set<string>()
   private hornLatched = false
-  private fpsEl: HTMLDivElement
-  private fpsFrames = 0
-  private fpsAcc = 0
-
-  private host: HTMLElement
 
   constructor(host: HTMLElement) {
     this.host = host
@@ -190,155 +210,62 @@ export class ThreeRide {
     const h = host.clientHeight || 640
     // Mid-range phones: cap pixel ratio, no MSAA on dense screens
     const dpr = Math.min(window.devicePixelRatio || 1, 1.75)
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: dpr < 1.5,
-      powerPreference: 'high-performance',
-    })
+    this.renderer = new THREE.WebGLRenderer({ antialias: dpr < 1.5, powerPreference: 'high-performance' })
     this.renderer.setPixelRatio(dpr)
     this.renderer.setSize(w, h)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
-    host.appendChild(this.renderer.domElement)
     this.renderer.domElement.style.display = 'block'
+    host.appendChild(this.renderer.domElement)
 
     this.camera = new THREE.PerspectiveCamera(68, w / h, 0.05, 220)
+    // Rider's eye: above and behind the handlebars
+    this.camera.position.set(0, 1.78, 0.95)
+    this.camera.rotation.set(-0.13, 0, 0)
+    this.bike.add(this.camera)
+    this.scene.add(this.bike)
 
-    this.fpsEl = document.createElement('div')
-    Object.assign(this.fpsEl.style, {
-      position: 'absolute',
-      left: '50%',
-      top: '118px',
-      transform: 'translateX(-50%)',
-      font: '600 11px system-ui',
-      color: '#fff',
-      background: 'rgba(0,0,0,0.45)',
-      padding: '2px 6px',
-      borderRadius: '6px',
-      zIndex: '20',
-      pointerEvents: 'none',
-    })
-    this.fpsEl.textContent = 'loading 3D…'
-    host.appendChild(this.fpsEl)
+    this.world = new World3D(this.scene, this.bike)
+    this.overlay = new Overlay3D(host)
+    this.overlay.setStatus('loading 3D…')
 
-    this.buildWorld()
     this.bindInput()
-    // Handy for poking at the prototype from devtools
     if (import.meta.env.DEV) (window as unknown as { __ride?: ThreeRide }).__ride = this
     window.addEventListener('resize', this.onResize)
   }
 
-  // ---------------------------------------------------------------- setup
-
-  private buildWorld() {
-    const sky = new THREE.Color(0x9fd4f0)
-    this.scene.background = sky
-    this.scene.fog = new THREE.Fog(0xcfe6f2, 45, 150)
-
-    const hemi = new THREE.HemisphereLight(0xdff2ff, 0x6b5a3a, 1.6)
-    this.scene.add(hemi)
-    const sun = new THREE.DirectionalLight(0xfff1d6, 2.2)
-    sun.position.set(-20, 30, 10)
-    this.scene.add(sun)
-
-    const road = new THREE.Mesh(
-      new THREE.PlaneGeometry(ROAD_HALF * 2, 400),
-      new THREE.MeshLambertMaterial({ map: this.roadTex }),
-    )
-    road.rotation.x = -Math.PI / 2
-    road.position.z = -150
-    this.scene.add(road)
-
-    const grass = new THREE.Mesh(
-      new THREE.PlaneGeometry(240, 400),
-      new THREE.MeshLambertMaterial({ map: this.grassTex }),
-    )
-    grass.rotation.x = -Math.PI / 2
-    grass.position.set(0, -0.02, -150)
-    this.scene.add(grass)
-
-    // Kacha shoulder strips
-    const shoulderMat = new THREE.MeshLambertMaterial({ color: 0xb39a6b })
-    for (const side of [-1, 1]) {
-      const s = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 400), shoulderMat)
-      s.rotation.x = -Math.PI / 2
-      s.position.set(side * (ROAD_HALF + 0.8), -0.01, -150)
-      this.scene.add(s)
-    }
-
-    // Distant Margalla-ish hills
-    const hillMat = new THREE.MeshLambertMaterial({ color: 0x5f7f58 })
-    for (let i = 0; i < 9; i++) {
-      const hill = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 6), hillMat)
-      hill.scale.set(30 + Math.random() * 30, 10 + Math.random() * 12, 12)
-      hill.position.set(-120 + i * 30, -2, -200)
-      this.scene.add(hill)
-    }
-
-    this.bike.add(this.camera)
-    this.scene.add(this.bike)
-  }
-
   async load() {
-    const loader = new GLTFLoader()
-    const names = ['cockpit', 'car_mehran', 'rickshaw', 'truck', 'chai_dhaba']
-    const results = await Promise.all(
-      names.map((n) =>
-        loader
-          .loadAsync(MODEL_URL(n))
-          .then((g) => [n, g.scene] as const)
-          .catch((e) => {
-            console.warn('[3d] failed to load', n, e)
-            return [n, null] as const
-          }),
-      ),
-    )
-    for (const [n, s] of results) {
-      if (!s) continue
-      prepModel(s)
-      this.templates.set(n, s)
-    }
-
-    // Cockpit rides with the camera. Blender: rider looks along +Y, so after
-    // glTF's Y-up conversion the bike faces -Z — same as the camera.
-    const cockpit = this.templates.get('cockpit')
+    this.lib = await loadModels((d, t) => this.overlay.setStatus(`loading 3D… ${d}/${t}`))
+    const cockpit = this.lib.get('cockpit')
     if (cockpit) {
+      this.cockpit = cockpit
       this.bike.add(cockpit)
       this.steer = cockpit.getObjectByName('steer') ?? null
     }
-    // Rider's eye: above and behind the handlebars
-    this.camera.position.set(0, 1.78, 0.95)
-    this.camera.rotation.set(-0.13, 0, 0)
-
-    // Roadside dhabas, recycled as we pass them
-    const dhaba = this.templates.get('chai_dhaba')
-    if (dhaba) {
-      for (let i = 0; i < 6; i++) {
-        const p = dhaba.clone()
-        const left = i % 2 === 0
-        p.position.set(left ? -(ROAD_HALF + 4.5) : ROAD_HALF + 4.5, 0, -20 - i * 28)
-        p.rotation.y = left ? Math.PI / 2 : -Math.PI / 2
-        this.scene.add(p)
-        this.props.push(p)
-      }
-    }
-    this.fpsEl.textContent = ''
+    this.world.initProps(this.lib)
+    this.overlay.setStatus('')
   }
 
   start() {
     this.running = true
     this.last = performance.now()
+    this.now = 0
+    this.nextNakaAt = rand(DIFFICULTY.nakaIntervalMin, DIFFICULTY.nakaIntervalMax)
     useGameStore.getState().patchRun({
       score: 0,
       coins: 0,
       fuel: this.fuel,
       dents: this.dents,
       speedKmh: Math.round(this.speed * 3.6),
+      chaseRemaining: null,
+      hasHelmet: false,
+      turboActive: false,
     })
-    // Seed a little traffic so the road isn't empty at the start
-    for (let i = 0; i < 5; i++) this.spawnVehicle(-25 - i * 22)
+    // A little traffic so the road isn't empty at the start
+    for (let i = 0; i < 5; i++) this.spawnNpc(-30 - i * 22, i === 0 ? 'rickshaw' : undefined)
     this.raf = requestAnimationFrame(this.loop)
   }
 
-  // ---------------------------------------------------------------- input
+  // ================================================================ input
 
   private onControls = (c: Controls) => {
     this.touch = c
@@ -351,6 +278,7 @@ export class ThreeRide {
     this.paused = false
     this.last = performance.now()
   }
+  private onNakaDecision = (d: { choice: 'papers' | 'chai' | 'run' }) => this.resolveNaka(d.choice)
   private onKeyDown = (e: KeyboardEvent) => {
     this.keys.add(e.key.toLowerCase())
     if ((e.key === 'h' || e.key === 'H') && !this.hornLatched) {
@@ -368,6 +296,7 @@ export class ThreeRide {
     EventBus.on('horn-press', this.onHornPress)
     EventBus.on('pause-request', this.onPause)
     EventBus.on('resume-request', this.onResume)
+    EventBus.on('naka-decision', this.onNakaDecision)
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
   }
@@ -391,239 +320,756 @@ export class ThreeRide {
     this.renderer.setSize(w, h)
   }
 
-  // ---------------------------------------------------------------- traffic
+  private lang() {
+    return useGameStore.getState().settings.language
+  }
+  private vol() {
+    return useGameStore.getState().settings.soundVolume
+  }
+  private meme(line: MemeLine | string, duration = 1600) {
+    const text = typeof line === 'string' ? line : localize(line, this.lang())
+    EventBus.emit('meme-popup', { text, duration })
+  }
 
-  private spawnVehicle(z = SPAWN_Z) {
-    const bag: VehicleKind[] = []
-    for (const k of Object.keys(VEHICLE_INFO) as VehicleKind[]) {
-      if (!this.templates.has(k)) continue
-      for (let i = 0; i < VEHICLE_INFO[k].weight; i++) bag.push(k)
+  // ================================================================ pools
+
+  private acquire(key: string, model: ModelName, cat: Entity['cat'], type: Entity['type'], scale: THREE.Vector3Tuple | number): Entity | null {
+    const tpl = this.lib.get(model)
+    if (!tpl) return null
+    let pool = this.pools.get(key)
+    if (!pool) {
+      pool = []
+      this.pools.set(key, pool)
     }
-    if (!bag.length) return
-    const kind = pick(bag)
-    const lane = Math.floor(Math.random() * LANES.length)
-    // Don't stack two vehicles on top of each other
-    if (this.vehicles.some((v) => v.active && v.lane === lane && Math.abs(v.root.position.z - z) < 14)) return
-
-    let v = this.vehicles.find((x) => !x.active && x.kind === kind)
-    if (!v) {
-      const root = this.templates.get(kind)!.clone()
-      root.scale.setScalar(VEHICLE_INFO[kind].scale)
-      const wheels: Vehicle['wheels'] = []
-      root.traverse((o) => {
-        // Only the wheel node itself; glTF splits multi-material meshes into child primitives
-        if (/^wheel_\d+$/.test(o.name)) wheels.push({ obj: o, radius: VEHICLE_INFO[kind].wheelR * VEHICLE_INFO[kind].scale })
-      })
+    let e = pool.find((x) => !x.active)
+    if (!e) {
+      const root = tpl.clone()
+      if (typeof scale === 'number') root.scale.setScalar(scale)
+      else root.scale.set(...scale)
       const box = new THREE.Box3().setFromObject(root)
       const size = box.getSize(new THREE.Vector3())
-      v = {
-        kind,
+      const parts: Record<string, THREE.Object3D> = {}
+      root.traverse((o) => {
+        if (o.name.startsWith('part_') && !parts[o.name]) parts[o.name] = o
+      })
+      const radius = cat === 'npc' ? NPC[type as NpcType].wheelR * (typeof scale === 'number' ? scale : 1) : 1
+      e = {
+        cat,
+        type,
         root,
         body: root.getObjectByName('body') ?? null,
-        wheels,
-        lane,
+        wheels: findWheels(root).map((obj) => ({ obj, radius })),
+        parts,
+        halfW: size.x / 2,
+        halfL: size.z / 2,
+        active: false,
+        lane: 0,
         targetX: 0,
         speed: 0,
+        baseSpeed: 0,
         phase: 0,
-        halfWidth: size.x / 2,
-        halfLength: size.z / 2,
-        active: false,
+        stopTimer: 0,
+        reacting: 0,
+        nearMissDone: false,
+        crossDir: 0,
+        bubble: null,
+        bubbleUntil: 0,
       }
       this.scene.add(root)
-      this.vehicles.push(v)
+      pool.push(e)
     }
-    const [lo, hi] = VEHICLE_INFO[kind].speed
-    v.active = true
-    v.lane = lane
-    v.targetX = LANES[lane]!
-    v.speed = lo + Math.random() * (hi - lo)
-    v.phase = Math.random() * Math.PI * 2
-    v.root.visible = true
-    v.root.position.set(v.targetX, 0, z)
-    // Models face +Y in Blender (-Z here) like the player, so we see their backs
-    v.root.rotation.set(0, 0, 0)
+    e.active = true
+    e.root.visible = true
+    e.root.rotation.set(0, 0, 0)
+    e.root.position.set(0, 0, 0)
+    if (e.body) {
+      e.body.position.set(0, 0, 0)
+      e.body.rotation.set(0, 0, 0)
+    }
+    e.nearMissDone = false
+    e.bubble = null
+    e.stopTimer = 0
+    e.reacting = 0
+    e.phase = Math.random() * 10
+    this.entities.push(e)
+    return e
   }
+
+  private release(e: Entity) {
+    e.active = false
+    e.root.visible = false
+    e.bubble = null
+  }
+
+  // ================================================================ spawning
+
+  private pickNpcType(): NpcType {
+    const eid = this.now < this.eidUntil
+    let total = 0
+    for (const t of Object.keys(NPC) as NpcType[]) total += NPC[t].weight + (eid ? NPC[t].eidBoost ?? 0 : 0)
+    let r = Math.random() * total
+    for (const t of Object.keys(NPC) as NpcType[]) {
+      r -= NPC[t].weight + (eid ? NPC[t].eidBoost ?? 0 : 0)
+      if (r <= 0) return t
+    }
+    return 'mehran'
+  }
+
+  private laneBusy(lane: number, z: number, gap = 14) {
+    return this.entities.some(
+      (e) => e.active && e.cat === 'npc' && e.lane === lane && Math.abs(e.root.position.z - z) < gap,
+    )
+  }
+
+  private spawnNpc(z = SPAWN_Z, forced?: NpcType) {
+    const type = forced ?? this.pickNpcType()
+    const def = NPC[type]
+    const lane = Math.floor(Math.random() * LANES.length)
+    if (type !== 'goat' && this.laneBusy(lane, z)) return
+    const e = this.acquire(`npc:${type}`, def.model, 'npc', type, def.scale)
+    if (!e) return
+    e.lane = lane
+    e.targetX = LANES[lane]
+    e.baseSpeed = e.speed = rand(def.speed[0], def.speed[1])
+    e.root.position.set(e.targetX, 0, z)
+
+    if (type === 'wrongway') {
+      // Faces you, riding against traffic
+      e.root.rotation.y = Math.PI
+      this.wrongWayWarnUntil = this.now + 1.4
+      this.shake = Math.max(this.shake, 0.25)
+      void hapticMedium()
+    } else if (type === 'goat') {
+      // Bakra wanders across the road from one side
+      e.crossDir = Math.random() < 0.5 ? 1 : -1
+      e.root.position.x = -e.crossDir * (ROAD_HALF + 1.5)
+      e.targetX = e.root.position.x
+      e.root.rotation.y = e.crossDir > 0 ? -Math.PI / 2 : Math.PI / 2
+      e.lane = -1
+    } else if (type === 'onewheel') {
+      this.meme(ONE_WHEEL)
+    }
+  }
+
+  private spawnHazard() {
+    const type = pick(['speedbreaker', 'pothole', 'gutter', 'puddle'] as const)
+    const def = HAZARD_MODEL[type]
+    const e = this.acquire(`hz:${type}`, def.model, 'hazard', type, def.scale)
+    if (!e) return
+    const x = type === 'speedbreaker' ? 0 : pick(LANES)
+    e.root.position.set(x, 0, SPAWN_Z * 0.95)
+    if (type !== 'speedbreaker') e.root.rotation.y = Math.random() * Math.PI
+  }
+
+  private spawnPickup(type: PickupType) {
+    const def = PICKUP_MODEL[type]
+    const e = this.acquire(`pu:${type}`, def.model, 'pickup', type, def.scale)
+    if (!e) return
+    e.root.position.set(pick(LANES), def.y, SPAWN_Z * 0.9)
+  }
+
+  private spawnLogic(dt: number) {
+    const t = Math.min(1, this.elapsed / DIFFICULTY.spawnRampSeconds)
+    const interval =
+      (DIFFICULTY.spawnIntervalStart + (DIFFICULTY.spawnIntervalMin - DIFFICULTY.spawnIntervalStart) * t) / 1000
+    this.spawnAcc += dt
+    if (this.spawnAcc >= interval) {
+      this.spawnAcc = 0
+      this.spawnNpc()
+    }
+
+    this.coinAcc += dt
+    if (this.coinAcc > 1) {
+      this.coinAcc = 0
+      if (Math.random() < DIFFICULTY.coinChancePerSec) this.spawnPickup('coin')
+    }
+    this.hazAcc += dt
+    if (this.hazAcc > 1.2) {
+      this.hazAcc = 0
+      if (Math.random() < DIFFICULTY.hazardChancePerSec) this.spawnHazard()
+    }
+    this.pupAcc += dt
+    if (this.pupAcc > 2) {
+      this.pupAcc = 0
+      if (Math.random() < DIFFICULTY.powerUpChancePerSec) this.spawnPickup(pick(['poyon', 'fuel', 'helmet'] as const))
+    }
+
+    if (!this.naka && !this.chasing && this.now * 1000 >= this.nextNakaAt) this.spawnNaka()
+
+    if (this.now >= this.loadShedUntil && Math.random() < (DIFFICULTY.loadSheddingChancePerMin / 60) * dt) {
+      this.loadShedUntil = this.now + DIFFICULTY.loadSheddingDurationMs / 1000
+      this.world.setNight(true)
+      this.meme(LOAD_SHEDDING)
+    }
+    if (this.loadShedUntil > 0 && this.now >= this.loadShedUntil) {
+      this.loadShedUntil = 0
+      this.world.setNight(false)
+    }
+
+    if (this.now * 1000 >= this.nextEidAt) {
+      this.nextEidAt += DIFFICULTY.eidModeIntervalMs
+      this.eidUntil = this.now + DIFFICULTY.eidModeDurationMs / 1000
+      this.meme(EID_MODE, 2500)
+    }
+  }
+
+  // ================================================================ horn
 
   private doHorn() {
+    if (this.gameOver || this.paused || !this.running) return
     hornSystem.unlock()
-    hornSystem.play('bike', useGameStore.getState().settings.soundVolume)
+    const store = useGameStore.getState()
+    const { hornAddict } = hornSystem.playRandom(store.settings.soundVolume, store.unlockedHorns)
     void hapticLight()
-    // Whoever is just ahead in your lane makes way (trucks honk back instead)
-    let target: Vehicle | null = null
-    for (const v of this.vehicles) {
-      if (!v.active) continue
-      const dz = -v.root.position.z
-      if (dz < 2 || dz > 30) continue
-      if (Math.abs(v.root.position.x - this.playerX) > v.halfWidth + 0.6) continue
-      if (!target || v.root.position.z > target.root.position.z) target = v
+    this.bump = Math.max(this.bump, 0.012)
+    if (hornAddict) {
+      hornSystem.playWhistle(store.settings.soundVolume)
+      store.addAchievement('horn_addict')
+      this.meme(HORN_ADDICT)
     }
-    if (!target) return
-    if (target.kind === 'truck') {
-      window.setTimeout(
-        () => hornSystem.play('truck', useGameStore.getState().settings.soundVolume),
-        250,
-      )
-      return
+
+    for (const e of this.entities) {
+      if (!e.active || e.cat !== 'npc') continue
+      const z = e.root.position.z
+      if (z > -4 || z < -45) continue
+      if (Math.abs(e.root.position.x - this.playerX) > e.halfW + 0.9) continue
+      const def = NPC[e.type as NpcType]
+      if (def.ignoresHorn) {
+        if (e.type === 'donkey') this.say(e, 'Dhenchu! 🫏')
+        continue
+      }
+      const roll = def.alwaysHonkBack ? 0.95 : Math.random()
+      if (roll < 0.6 && e.type !== 'wrongway') {
+        const dir = e.root.position.x < this.playerX ? -1 : 1
+        const nl = THREE.MathUtils.clamp(e.lane + dir, 0, LANES.length - 1)
+        e.lane = nl
+        e.targetX = LANES[nl]
+        e.reacting = 0.8
+        this.say(e, localize(pick(HORN_REACT_MOVE), this.lang()))
+      } else if (roll >= 0.9) {
+        window.setTimeout(() => hornSystem.play(e.type === 'truck' ? 'truck' : 'rickshaw', this.vol()), 220)
+        this.say(e, localize(pick(HORN_REACT_BACK), this.lang()))
+      }
     }
-    const options = [target.lane - 1, target.lane + 1].filter((l) => l >= 0 && l < LANES.length)
-    const lane = pick(options)
-    target.lane = lane
-    target.targetX = LANES[lane]!
   }
 
-  // ---------------------------------------------------------------- loop
+  private say(e: Entity, text: string) {
+    e.bubble = text
+    e.bubbleUntil = this.now + 1.3
+  }
 
-  private loop = (now: number) => {
+  // ================================================================ loop
+
+  private loop = (t: number) => {
     this.raf = requestAnimationFrame(this.loop)
-    const dt = Math.min(0.05, (now - this.last) / 1000)
-    this.last = now
-
-    this.fpsFrames++
-    this.fpsAcc += dt
-    if (this.fpsAcc >= 0.5) {
-      this.fpsEl.textContent = `${Math.round(this.fpsFrames / this.fpsAcc)} fps · 3D beta`
-      this.fpsFrames = 0
-      this.fpsAcc = 0
+    const dt = Math.min(0.05, (t - this.last) / 1000)
+    this.last = t
+    this.overlay.tickFps(dt)
+    if (this.running && !this.paused && !this.gameOver && this.naka?.state !== 'waiting') {
+      this.update(dt)
     }
-
-    if (!this.running || this.paused || this.gameOver) {
-      this.renderer.render(this.scene, this.camera)
-      return
-    }
-    this.update(dt, now)
     this.renderer.render(this.scene, this.camera)
+    this.overlay.drawBubbles(this.entities, this.camera, this.renderer.domElement, this.now)
   }
 
-  private update(dt: number, now: number) {
+  /** One simulation step. Public so the 3D ride can be stepped from devtools. */
+  update(dt: number) {
+    this.now += dt
     this.elapsed += dt
     const c = this.controls()
+    const bike = BIKES[useGameStore.getState().selectedBike]
 
-    // Speed: ramps up over time, brake pulls it down
-    const maxSpeed = 16 + Math.min(10, this.elapsed * 0.08)
-    if (c.brake) this.speed = Math.max(4, this.speed - 14 * dt)
-    else this.speed = Math.min(maxSpeed, this.speed + 3 * dt)
+    // ---- speed
+    let target = (BASE_SPEED + Math.min(MAX_EXTRA_SPEED, this.elapsed * DIFFICULTY.speedRampPerSec * (BASE_SPEED / DIFFICULTY.baseSpeed))) * bike.speedMul
+    if (this.now < this.turboUntil) target *= 1.5
+    else if (this.turboUntil > 0 && this.now < this.turboUntil + 1.5) target *= 0.7 // POYON gum
+    if (this.now < this.milkSlowUntil) target *= 0.55
+    if (bike.stallChancePerSec > 0 && this.now >= this.stallUntil && Math.random() < bike.stallChancePerSec * dt) {
+      this.stallUntil = this.now + 1
+      this.meme('Engine stall!')
+    }
+    if (this.now < this.stallUntil) target *= 0.1
+    if (c.brake) {
+      target *= DIFFICULTY.brakeFactor / Math.max(0.5, bike.brakeMul)
+      if (this.speed > 10 && Math.random() < 0.05) hornSystem.playScreech(this.vol())
+    }
+    const rate = c.brake ? 9 * bike.brakeMul : 2.5
+    this.speed += THREE.MathUtils.clamp(target - this.speed, -rate * dt * 2, rate * dt)
 
-    // Steering + lean
+    // ---- steering, lean, bumps
     const steerInput = (c.right ? 1 : 0) - (c.left ? 1 : 0)
     this.playerX = THREE.MathUtils.clamp(this.playerX + steerInput * 3.6 * dt, -PLAYER_X_LIMIT, PLAYER_X_LIMIT)
     this.lean = THREE.MathUtils.lerp(this.lean, -steerInput * 0.16, 1 - Math.exp(-6 * dt))
-    this.bike.position.x = this.playerX
-    this.bike.rotation.z = this.lean
-    // Engine/road buzz
-    this.bike.position.y = Math.sin(now / 37) * 0.004 * (this.speed / 15)
+    this.bump = Math.max(0, this.bump - dt * 0.4)
+    this.jolt *= Math.exp(-8 * dt)
+    this.shake = Math.max(0, this.shake - dt)
+    const t = this.now
+    this.bike.position.x = this.playerX + (this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.25 : 0)
+    this.bike.position.y =
+      Math.sin(t * 27) * 0.004 * (this.speed / 15) +
+      Math.sin(this.bump * 40) * this.bump * 6 +
+      (this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.12 : 0)
+    this.bike.rotation.z = this.lean + Math.sin(t * 40) * this.jolt
     if (this.steer) {
       this.steer.rotation.y = THREE.MathUtils.lerp(this.steer.rotation.y, -steerInput * 0.14, 1 - Math.exp(-10 * dt))
     }
-    // Invulnerability blink on the cockpit
-    if (this.templates.get('cockpit')) {
-      this.templates.get('cockpit')!.visible = now > this.invulnUntil || Math.floor(now / 90) % 2 === 0
+    if (this.cockpit) {
+      this.cockpit.visible = this.now > this.invulnUntil || Math.floor(this.now * 11) % 2 === 0
     }
 
-    // Road scroll
+    // ---- world
     const move = this.speed * dt
     this.distance += move
-    this.roadTex.offset.y = (this.roadTex.offset.y + (move / 400) * 40) % 1
-    this.grassTex.offset.y = (this.grassTex.offset.y + (move / 400) * 60) % 1
+    this.world.update(move, dt)
+    this.spawnLogic(dt)
+    this.updateEntities(dt, move)
+    this.updateNaka(dt, move, c)
+    this.updatePolice(dt)
 
-    // Roadside props
-    for (const p of this.props) {
-      p.position.z += move
-      if (p.position.z > 20) p.position.z -= 6 * 28
-    }
-
-    // Traffic
-    const spawnEvery = Math.max(0.75, 1.9 - this.elapsed * 0.01)
-    this.spawnAcc += dt
-    if (this.spawnAcc > spawnEvery) {
-      this.spawnAcc = 0
-      this.spawnVehicle()
-    }
-
-    for (const v of this.vehicles) {
-      if (!v.active) continue
-      const rel = this.speed - v.speed
-      v.root.position.z += rel * dt
-      v.root.position.x = THREE.MathUtils.lerp(v.root.position.x, v.targetX, 1 - Math.exp(-2.2 * dt))
-      v.phase += dt
-
-      // Wheels spin at the vehicle's own ground speed
-      for (const w of v.wheels) w.obj.rotation.x -= (v.speed / w.radius) * dt
-
-      if (v.body) {
-        if (v.kind === 'rickshaw') {
-          // Qingqi wobble: roll + bounce + a little yaw
-          v.body.rotation.z = Math.sin(v.phase * 5.2) * 0.045
-          v.body.rotation.y = Math.sin(v.phase * 2.1) * 0.02
-          v.body.position.y = Math.abs(Math.sin(v.phase * 7)) * 0.025
-        } else if (v.kind === 'truck') {
-          v.body.rotation.z = Math.sin(v.phase * 1.6) * 0.018
-          v.body.position.y = Math.sin(v.phase * 3.1) * 0.012
-        } else {
-          v.body.rotation.x = Math.sin(v.phase * 4.3) * 0.008
-          v.body.position.y = Math.sin(v.phase * 6.7) * 0.01
-        }
-        // Lean into lane changes
-        v.body.rotation.z += (v.targetX - v.root.position.x) * -0.02
-      }
-
-      // Collision with the bike (bike sits at z≈0)
-      const dz = v.root.position.z
-      if (
-        now > this.invulnUntil &&
-        Math.abs(dz) < v.halfLength + 0.3 &&
-        Math.abs(v.root.position.x - this.playerX) < v.halfWidth + PLAYER_HALF_WIDTH
-      ) {
-        this.crash(v, now)
-      }
-
-      if (dz > DESPAWN_Z || dz < SPAWN_Z - 40) {
-        v.active = false
-        v.root.visible = false
-      }
-    }
-
-    // Fuel + score
-    this.fuel = Math.max(0, this.fuel - DIFFICULTY.fuelDrainPerSec * 0.5 * dt)
-    this.score = Math.floor(this.distance / 2)
+    // ---- fuel, score, HUD
+    this.fuel = Math.max(0, this.fuel - DIFFICULTY.fuelDrainPerSec * 0.6 * (this.speed / BASE_SPEED) * dt)
+    this.score = Math.floor(this.distance / 2) + this.runCoins * 5 + this.bonus
     if (this.fuel <= 0) this.endRun()
+
+    this.overlay.setWrongWay(this.now < this.wrongWayWarnUntil)
+    this.overlay.setSiren(this.chasing ? (Math.floor(this.now * 7) % 2 === 0 ? 'red' : 'blue') : null)
 
     this.hudAcc += dt
     if (this.hudAcc > 0.1) {
       this.hudAcc = 0
       useGameStore.getState().patchRun({
         score: this.score,
+        coins: this.runCoins,
         speedKmh: Math.round(this.speed * 3.6),
         fuel: this.fuel,
         dents: this.dents,
+        hasHelmet: this.hasHelmet,
+        turboActive: this.now < this.turboUntil,
+        chaseRemaining: this.chasing ? Math.max(0, this.chaseUntil - this.now) : null,
       })
+      if (this.chasing) EventBus.emit('chase-timer', { remaining: Math.max(0, this.chaseUntil - this.now) })
     }
   }
 
-  private crash(v: Vehicle, now: number) {
-    this.dents -= 1
-    this.invulnUntil = now + DIFFICULTY.invulnMs
+  private updateEntities(dt: number, move: number) {
+    for (const e of this.entities) {
+      if (!e.active) continue
+      const r = e.root
+      if (e.cat === 'npc') this.npcBehaviour(e, dt)
+      const own = e.cat === 'npc' ? e.speed : 0
+      r.position.z += move - own * dt
+      if (e.cat === 'npc' && e.type !== 'goat') {
+        r.position.x = THREE.MathUtils.lerp(r.position.x, e.targetX, 1 - Math.exp(-2.2 * dt))
+      }
+      if (e.cat === 'pickup') {
+        r.rotation.y += dt * 2.4
+        r.position.y = PICKUP_MODEL[e.type as PickupType].y + Math.sin(this.now * 3 + e.phase) * 0.06
+      }
+
+      const z = r.position.z
+      const dx = Math.abs(r.position.x - this.playerX)
+      const bikeHalf = PLAYER_HALF_WIDTH * BIKES[useGameStore.getState().selectedBike].hitboxScale
+      const overlapZ = Math.abs(z) < e.halfL + 0.4
+
+      if (overlapZ) {
+        if (e.cat === 'npc' && dx < e.halfW * 0.9 + bikeHalf) {
+          this.hitNpc(e)
+        } else if (e.cat === 'hazard' && (e.type === 'speedbreaker' || dx < e.halfW * 0.8 + bikeHalf)) {
+          this.hitHazard(e)
+          this.release(e)
+          continue
+        } else if (e.cat === 'pickup' && dx < 0.8) {
+          this.collect(e)
+          this.release(e)
+          continue
+        }
+      }
+
+      // Near miss: passing alongside without touching
+      if (e.cat === 'npc' && !e.nearMissDone && z > 0 && z < e.halfL + 1) {
+        e.nearMissDone = true
+        const gap = dx - (e.halfW + bikeHalf)
+        if (gap > 0 && gap < 0.55 && this.now > this.nearMissCd) {
+          this.nearMissCd = this.now + 1.5
+          this.bonus += DIFFICULTY.nearMissBonus
+          const line = Math.random() < 0.08 ? pick(RARE_POPUPS) : pick(NEAR_MISS)
+          this.meme(line)
+          void hapticLight()
+        }
+      }
+
+      // Trucks lean on the horn when you sit right behind them
+      if (e.type === 'truck' && z < -10 && z > -30 && dx < 0.8 && Math.random() < 0.3 * dt) {
+        hornSystem.play('truck', this.vol())
+      }
+
+      if (z > DESPAWN_Z || z < SPAWN_Z - 60) this.release(e)
+    }
+    this.entities = this.entities.filter((e) => e.active)
+  }
+
+  private npcBehaviour(e: Entity, dt: number) {
+    const type = e.type as NpcType
+    const r = e.root
+    e.phase += dt
+    e.reacting = Math.max(0, e.reacting - dt)
+
+    // Random lane wander (not right on top of you)
+    if (type !== 'goat' && type !== 'wrongway' && !e.reacting && r.position.z < -25 && Math.random() < 0.25 * dt) {
+      const nl = THREE.MathUtils.clamp(e.lane + (Math.random() < 0.5 ? -1 : 1), 0, LANES.length - 1)
+      if (!this.laneBusy(nl, r.position.z, 10)) {
+        e.lane = nl
+        e.targetX = LANES[nl]
+      }
+    }
+
+    // Rickshaws brake out of nowhere for a sawari; wagons cut across and stop
+    if (type === 'rickshaw' && e.stopTimer <= 0 && r.position.z < -12 && Math.random() < 0.25 * dt) {
+      e.stopTimer = rand(1.2, 2.2)
+      this.say(e, 'Sawari!')
+    }
+    if (type === 'wagon' && e.stopTimer <= 0 && r.position.z < -15 && Math.random() < 0.18 * dt) {
+      e.lane = Math.floor(Math.random() * LANES.length)
+      e.targetX = LANES[e.lane]
+      e.stopTimer = 1.5
+      this.say(e, 'Pindi! Pindi!')
+    }
+    if (e.stopTimer > 0) {
+      e.stopTimer -= dt
+      e.speed = THREE.MathUtils.lerp(e.speed, 0, 1 - Math.exp(-4 * dt))
+    } else if (type !== 'goat') {
+      e.speed = THREE.MathUtils.lerp(e.speed, e.baseSpeed, 1 - Math.exp(-1.5 * dt))
+    }
+
+    // Wheels roll at the vehicle's own ground speed
+    for (const w of e.wheels) w.obj.rotation.x -= (e.speed / w.radius) * dt
+
+    const b = e.body
+    const p = e.phase
+    switch (type) {
+      case 'rickshaw':
+        if (b) {
+          b.rotation.z = Math.sin(p * 5.2) * 0.045
+          b.rotation.y = Math.sin(p * 2.1) * 0.02
+          b.position.y = Math.abs(Math.sin(p * 7)) * 0.025
+        }
+        break
+      case 'truck':
+        if (b) {
+          b.rotation.z = Math.sin(p * 1.6) * 0.018
+          b.position.y = Math.sin(p * 3.1) * 0.012
+        }
+        break
+      case 'donkey': {
+        const d = e.parts['part_donkey']
+        if (d) {
+          d.position.y = Math.abs(Math.sin(p * 6)) * 0.05
+          d.rotation.x = Math.sin(p * 6) * 0.04
+        }
+        if (b) b.rotation.z = Math.sin(p * 3) * 0.02
+        break
+      }
+      case 'onewheel':
+        // Wheelie: front up, weaving between lanes
+        r.rotation.x = 0.32 + Math.sin(p * 3.3) * 0.08
+        r.position.y = 0.15
+        r.rotation.z = Math.sin(p * 2.2) * 0.12
+        e.targetX = LANES[e.lane] + Math.sin(p * 1.4) * 0.5
+        break
+      case 'goat': {
+        // Walks across, legs swinging, head bobbing; stops to stare sometimes
+        if (e.stopTimer <= 0 && Math.random() < 0.15 * dt) e.stopTimer = rand(0.6, 1.4)
+        const walking = e.stopTimer <= 0
+        if (walking) r.position.x += e.crossDir * 1.3 * dt
+        const swing = walking ? Math.sin(p * 9) * 0.5 : 0
+        const legs = ['part_leg1_1', 'part_leg11', 'part_leg_1_1', 'part_leg_11']
+        legs.forEach((n, i) => {
+          const leg = e.parts[n]
+          if (leg) leg.rotation.x = (i === 0 || i === 3 ? swing : -swing)
+        })
+        const head = e.parts['part_ghead']
+        if (head) head.rotation.x = walking ? Math.sin(p * 4.5) * 0.12 : Math.sin(p * 1.2) * 0.3
+        if (Math.abs(r.position.x) > ROAD_HALF + 3) this.release(e)
+        break
+      }
+      default:
+        if (b) {
+          b.rotation.x = Math.sin(p * 4.3) * 0.008
+          b.position.y = Math.sin(p * 6.7) * 0.01
+        }
+    }
+    // Lean into lane changes
+    if (b && type !== 'goat') b.rotation.z += (e.targetX - r.position.x) * -0.02
+  }
+
+  // ================================================================ hits & pickups
+
+  private hitNpc(e: Entity) {
+    if (this.now < this.invulnUntil || this.gameOver) return
+    if (e.type === 'doodh') {
+      this.milkSlowUntil = this.now + 2.5
+      this.overlay.splash('rgba(255,255,255,0.75)')
+      this.meme('Doodh hi doodh!')
+    } else {
+      this.meme(e.type === 'truck' ? 'Dekh magar pyar se!' : e.type === 'donkey' ? 'Gadha bhi hans raha hai' : 'Oye! Dent pe dent!')
+    }
     this.speed *= 0.45
+    // Knock it aside so we don't hit it twice
+    e.targetX = e.root.position.x + (e.root.position.x >= this.playerX ? 1.6 : -1.6)
+    this.takeDent()
+  }
+
+  private takeDent() {
+    this.dents -= 1
+    this.invulnUntil = this.now + DIFFICULTY.invulnMs / 1000
+    this.shake = 0.45
+    hornSystem.playCrash(this.vol())
     void hapticHeavy()
-    hornSystem.play(v.kind === 'truck' ? 'truck' : v.kind === 'rickshaw' ? 'rickshaw' : 'bike',
-      useGameStore.getState().settings.soundVolume)
-    EventBus.emit('meme-popup', { text: v.kind === 'truck' ? 'Dekh magar pyar se!' : 'Oye! Dent pe dent!' })
-    // Knock the vehicle aside so we don't hit it twice
-    v.targetX = v.root.position.x + (v.root.position.x > this.playerX ? 1.5 : -1.5)
     if (this.dents <= 0) this.endRun()
   }
+
+  private hitHazard(e: Entity) {
+    switch (e.type as HazardType) {
+      case 'speedbreaker':
+        this.speed *= 0.85
+        this.bump = 0.06
+        void hapticMedium()
+        break
+      case 'pothole':
+        this.jolt = 0.05
+        this.bump = 0.03
+        void hapticLight()
+        break
+      case 'gutter':
+        if (this.now >= this.invulnUntil) {
+          this.meme('Gutter mein gaya!')
+          this.takeDent()
+        }
+        break
+      case 'puddle':
+        this.overlay.splash('rgba(90,170,220,0.55)')
+        break
+    }
+  }
+
+  private collect(e: Entity) {
+    switch (e.type as PickupType) {
+      case 'coin':
+        this.runCoins += 1
+        void hapticLight()
+        break
+      case 'poyon':
+        this.turboUntil = this.now + 5
+        this.meme(POYON_OIL)
+        window.setTimeout(() => !this.gameOver && this.meme(POYON_GUM), 5000)
+        void hapticMedium()
+        break
+      case 'fuel':
+        this.fuel = Math.min(DIFFICULTY.maxFuel, this.fuel + 40)
+        useGameStore.getState().bumpPetrolPrice()
+        this.meme(`${localize(PETROL_PRICE, this.lang())} Rs.${useGameStore.getState().petrolPrice}`)
+        break
+      case 'helmet':
+        this.hasHelmet = true
+        this.meme('Helmet laga liya — ab naka se darr nahi')
+        break
+    }
+  }
+
+  // ================================================================ naka & chase
+
+  private spawnNaka() {
+    const group = new THREE.Group()
+    const add = (name: ModelName, x: number, z: number, rotY = 0, scale = 1) => {
+      const tpl = this.lib.get(name)
+      if (!tpl) return null
+      const o = tpl.clone()
+      o.position.set(x, 0, z)
+      o.rotation.y = rotY
+      o.scale.setScalar(scale)
+      group.add(o)
+      return o
+    }
+    // "NAKA AHEAD" banner first, then the checkpoint itself
+    add('banner_ahead', 0, 0, 0, 1.4)
+    add('banner_naka', 0, -55, 0, 1.4)
+    const gate = add('boom_gate', 0.4, -60, 0, 1.25)
+    add('barricade', -(ROAD_HALF + 0.2), -61, 0.15, 1)
+    add('barricade', ROAD_HALF + 0.4, -61, -0.15, 1)
+    for (let i = 0; i < 6; i++) add('cone', -2.4 + i * 0.95, -50 + (i % 2) * 0.6, 0, 1)
+    add('thulla', ROAD_HALF - 0.6, -58.5, Math.PI * 0.85, 1)
+    add('thulla', -(ROAD_HALF - 0.4), -62, -Math.PI * 0.8, 1)
+    group.position.z = SPAWN_Z + 20
+    this.scene.add(group)
+    this.naka = {
+      group,
+      arm: gate?.getObjectByName('part_arm') ?? null,
+      state: 'approach',
+      armTarget: 0,
+    }
+    this.meme(NAKA_BANNER, 2500)
+    void hapticNotify()
+  }
+
+  /** Z of the boom gate relative to the bike */
+  private nakaGateZ() {
+    return this.naka ? this.naka.group.position.z - 60 : 0
+  }
+
+  private updateNaka(dt: number, move: number, c: Controls) {
+    const n = this.naka
+    if (!n) return
+    n.group.position.z += move
+    if (n.arm) n.arm.rotation.z = THREE.MathUtils.lerp(n.arm.rotation.z, n.armTarget, 1 - Math.exp(-4 * dt))
+    const gz = this.nakaGateZ()
+
+    if (n.state === 'approach' && this.hasHelmet && gz > -20) {
+      this.hasHelmet = false
+      this.meme(HELMET_PASS)
+      this.openGate()
+    } else if (n.state === 'approach' && c.brake && gz > -45 && gz < -5) {
+      // Braking for the naka: roll to a stop just before the boom
+      n.state = 'stopping'
+    }
+    if (n.state === 'stopping') {
+      const dist = Math.max(0.5, -gz - 4)
+      const decel = Math.max(6, (this.speed * this.speed) / (2 * dist))
+      this.speed = Math.max(0, this.speed - decel * dt)
+      if (this.speed < 0.6 || gz > -4) {
+        // Stopped properly: the thulla walks over
+        n.state = 'waiting'
+        this.speed = 0
+        useGameStore.getState().setScreen('naka')
+        EventBus.emit('naka-choice')
+      }
+    } else if (n.state === 'approach' && gz > -7) {
+      // Blew through the naka
+      n.state = 'smashed'
+      n.armTarget = 1.35
+      this.shake = 0.3
+      this.startChase()
+    }
+    if (n.group.position.z > 90) {
+      this.scene.remove(n.group)
+      this.naka = null
+    }
+  }
+
+  private openGate() {
+    if (!this.naka) return
+    this.naka.state = 'open'
+    this.naka.armTarget = 1.35
+    this.scheduleNextNaka()
+  }
+
+  private resolveNaka(choice: 'papers' | 'chai' | 'run') {
+    const n = this.naka
+    useGameStore.getState().setScreen('playing')
+    this.last = performance.now()
+    if (!n) return
+    if (choice === 'papers') {
+      this.meme('Kaghaz check…', 2500)
+      n.state = 'waiting'
+      window.setTimeout(() => this.openGate(), 3000)
+    } else if (choice === 'chai') {
+      if (this.runCoins >= 20) this.runCoins -= 20
+      else useGameStore.getState().spendCoins(20)
+      this.meme('Chai pani OK — jao!')
+      this.openGate()
+    } else {
+      n.state = 'smashed'
+      n.armTarget = 1.35
+      this.startChase()
+    }
+  }
+
+  private scheduleNextNaka() {
+    this.nextNakaAt = this.now * 1000 + rand(DIFFICULTY.nakaIntervalMin, DIFFICULTY.nakaIntervalMax)
+  }
+
+  private startChase() {
+    if (this.chasing) return
+    this.chasing = true
+    this.chaseUntil = this.now + DIFFICULTY.chaseEscapeMs / 1000
+    // Police bike starts behind you (you hear it, see the lights) and closes in
+    const e = this.acquire('police', 'police_bike', 'npc', 'mehran', 1)
+    if (e) {
+      // Not part of normal traffic
+      this.entities = this.entities.filter((x) => x !== e)
+      e.root.position.set(this.playerX, 0, 26)
+      if (!this.policeMats.length) this.policeMats = ownMaterials(e.root)
+      this.police = e
+    }
+    EventBus.emit('chase-start')
+    hornSystem.playSiren(this.vol(), 1.5)
+    void hapticNotify()
+  }
+
+  private updatePolice(dt: number) {
+    if (!this.chasing) return
+    const p = this.police
+    if (p) {
+      // Traffic ahead slows the mamay down too
+      const crowded = this.entities.filter((e) => e.cat === 'npc' && e.root.position.z > -40 && e.root.position.z < 0).length
+      // Ride fast and they fall back; slow down and they close in
+      const close = THREE.MathUtils.clamp(1.4 + (BASE_SPEED * 1.25 - this.speed) * 0.3, 0.3, 4) * (crowded > 3 ? 0.5 : 1)
+      p.root.position.z -= close * dt
+      // Pulls up alongside you at the end
+      const sideX = this.playerX + (this.playerX > 0 ? -1.3 : 1.3)
+      p.root.position.x = THREE.MathUtils.lerp(p.root.position.x, p.root.position.z < 6 ? sideX : this.playerX, 1 - Math.exp(-2 * dt))
+      for (const w of p.wheels) w.obj.rotation.x -= ((this.speed + close) / 0.33) * dt
+      const red = Math.floor(this.now * 7) % 2 === 0
+      for (const m of this.policeMats) m.emissive.setHex(red ? 0x550000 : 0x000a55)
+      if (Math.random() < 0.6 * dt) hornSystem.playSiren(this.vol() * 0.5, 0.4)
+      if (p.root.position.z <= -0.5) {
+        this.catchPlayer()
+        return
+      }
+    }
+    if (this.now >= this.chaseUntil) this.escapeChase()
+  }
+
+  private endChase(escaped: boolean) {
+    this.chasing = false
+    if (this.police) {
+      this.release(this.police)
+      this.police = null
+    }
+    EventBus.emit('chase-end', { escaped })
+    this.scheduleNextNaka()
+  }
+
+  private catchPlayer() {
+    this.meme(CHALAN, 2000)
+    window.setTimeout(() => !this.gameOver && this.meme(POLICE_CATCH, 2000), 900)
+    this.runCoins = Math.max(0, this.runCoins - 50)
+    useGameStore.getState().spendCoins(Math.min(50, useGameStore.getState().totalCoins))
+    this.endChase(false)
+    this.invulnUntil = 0
+    this.takeDent()
+  }
+
+  private escapeChase() {
+    this.meme(CHASE_ESCAPE)
+    this.endChase(true)
+  }
+
+  // ================================================================ end
 
   private endRun() {
     if (this.gameOver) return
     this.gameOver = true
+    this.world.setNight(false)
     const store = useGameStore.getState()
-    store.patchRun({ score: this.score, dents: this.dents, fuel: this.fuel })
-    store.setLastGameOverLine('3D test ride khatam — kaisa laga?')
+    const line = localize(pick(GAME_OVER_LINES), this.lang())
+    store.patchRun({ score: this.score, dents: this.dents, fuel: this.fuel, chaseRemaining: null })
+    store.setLastGameOverLine(line)
     store.setLastScore(this.score)
     store.setBestIfHigher(this.score)
+    store.addCoins(this.runCoins)
+    EventBus.emit('game-over', { score: this.score, coins: this.runCoins, reason: line })
     store.setScreen('gameover')
   }
-
-  // ---------------------------------------------------------------- teardown
 
   destroy() {
     cancelAnimationFrame(this.raf)
@@ -631,23 +1077,29 @@ export class ThreeRide {
     EventBus.off('horn-press', this.onHornPress)
     EventBus.off('pause-request', this.onPause)
     EventBus.off('resume-request', this.onResume)
+    EventBus.off('naka-decision', this.onNakaDecision)
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('resize', this.onResize)
+    const seen = new Set<unknown>()
     this.scene.traverse((o) => {
       const mesh = o as THREE.Mesh
-      if (mesh.isMesh) {
-        mesh.geometry?.dispose()
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
-        for (const m of mats) {
-          const mm = m as THREE.MeshLambertMaterial
-          mm.map?.dispose()
-          m.dispose()
-        }
+      if (!mesh.isMesh) return
+      if (!seen.has(mesh.geometry)) {
+        seen.add(mesh.geometry)
+        mesh.geometry.dispose()
+      }
+      for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        if (seen.has(m)) continue
+        seen.add(m)
+        ;(m as THREE.MeshLambertMaterial).map?.dispose()
+        m.dispose()
       }
     })
+    this.world.roadTex.dispose()
+    this.world.grassTex.dispose()
     this.renderer.dispose()
     this.renderer.domElement.remove()
-    this.fpsEl.remove()
+    this.overlay.destroy()
   }
 }

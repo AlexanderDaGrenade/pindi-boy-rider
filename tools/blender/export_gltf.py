@@ -13,6 +13,8 @@ What it does:
         each wheel's origin at its axle so the game can spin it
       - kind cockpit: "steer" (handlebars, mirrors, lamp, speedo, garland) + "tank"
       - kind static: one "body"
+      - --parts EMPTY,EMPTY: each named empty's meshes become a separate "part_<name>"
+        mesh pivoted at that empty (legs, heads, a donkey pulling a cart …)
   * decimates the body toward --tris triangles (wheels get a small fixed budget)
   * exports Y-up .glb with embedded textures
 """
@@ -27,10 +29,18 @@ ap.add_argument("--kind", required=True, choices=["car", "rickshaw", "truck", "b
 ap.add_argument("--out", required=True)
 ap.add_argument("--tris", type=int, default=8000, help="target triangles for the main mesh")
 ap.add_argument("--wheel-tris", type=int, default=500)
+ap.add_argument("--parts", default="", help="comma-separated empty names to keep as movable parts")
+ap.add_argument("--part-tris", type=int, default=900)
+ap.add_argument(
+    "--mesh-part",
+    action="append",
+    default=[],
+    help="NAME=glob,glob@PIVOT_OBJECT: loose meshes to group into part_NAME, pivoted at PIVOT_OBJECT",
+)
 args = ap.parse_args(argv)
 
 # Empties whose children are wheels, by naming convention in the source files
-WHEEL_PREFIXES = ("wh", "fw", "rw", "cd_fw", "cd_rw", "rwi", "rwo")
+WHEEL_PREFIXES = ("wh", "fw", "rw", "cd_fw", "cd_rw", "rwi", "rwo", "w-", "w1")
 COCKPIT_FIXED_PREFIXES = ("tank", "tcap")
 
 
@@ -177,14 +187,53 @@ if args.kind == "cockpit":
     pivot = stem.matrix_world.translation.copy() if stem else None
     groups["steer"] = (steer, pivot)
     groups["tank"] = (fixed, None)
-elif args.kind == "static":
-    groups["body"] = (meshes, None)
 else:
-    wheel_empties = [
+    assigned = set()
+    # Named parts first, deepest empties first so a head inside a donkey stays the head's
+    part_names = [n.strip() for n in args.parts.split(",") if n.strip()]
+    part_empties = [scene.objects[n] for n in part_names if n in scene.objects]
+
+    def depth(o):
+        d = 0
+        while o.parent is not None:
+            d += 1
+            o = o.parent
+        return d
+
+    import fnmatch
+
+    for spec in args.mesh_part:
+        pname, rest = spec.split("=", 1)
+        globs, _, pivot_name = rest.partition("@")
+        pats = [g.strip() for g in globs.split(",") if g.strip()]
+        kids = [m for m in meshes if m.name not in assigned and any(fnmatch.fnmatch(m.name, p) for p in pats)]
+        if not kids:
+            continue
+        for k in kids:
+            assigned.add(k.name)
+        piv_obj = scene.objects.get(pivot_name) if pivot_name else None
+        if piv_obj is not None and piv_obj.type == "MESH":
+            ws = [piv_obj.matrix_world @ mathutils.Vector(c) for c in piv_obj.bound_box]
+            piv = sum(ws, mathutils.Vector()) / 8
+        elif piv_obj is not None:
+            piv = piv_obj.matrix_world.translation.copy()
+        else:
+            piv = None
+        groups[f"part_{pname}"] = (kids, piv)
+
+    for e in sorted(part_empties, key=depth, reverse=True):
+        kids = [m for m in meshes if m.name not in assigned and m in e.children_recursive]
+        if not kids:
+            continue
+        for k in kids:
+            assigned.add(k.name)
+        safe = "".join(ch if ch.isalnum() else "_" for ch in e.name)
+        groups[f"part_{safe}"] = (kids, e.matrix_world.translation.copy())
+
+    wheel_empties = [] if args.kind == "static" else [
         o for o in scene.objects
         if o.type == "EMPTY" and o is not root and o.name.startswith(WHEEL_PREFIXES)
     ]
-    assigned = set()
     for i, e in enumerate(sorted(wheel_empties, key=lambda e: e.name)):
         kids = [m for m in meshes if m.name not in assigned and m in e.children_recursive]
         if not kids:
@@ -236,7 +285,11 @@ for name, (objs, pivot) in groups.items():
         scene.cursor.location = (0, 0, 0)
         bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
 
-    budget = args.wheel_tris if name.startswith("wheel_") else args.tris
+    budget = (
+        args.wheel_tris if name.startswith("wheel_")
+        else args.part_tris if name.startswith("part_")
+        else args.tris
+    )
     before = tri_count(obj)
     if before > budget:
         mod = obj.modifiers.new("decimate", "DECIMATE")

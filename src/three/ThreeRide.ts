@@ -125,7 +125,34 @@ const PLAYER_HALF_WIDTH = 0.35
 const PLAYER_X_LIMIT = 3.3
 /** 2D tuning is in px/s; this maps its base speed (220) to ~14 m/s (50 km/h) */
 const BASE_SPEED = 14
-const MAX_EXTRA_SPEED = 12
+
+/**
+ * 3D difficulty. Tuned with tools/tuning/bot3d.js toward a 1–3 minute
+ * average run; the 2D game keeps its own numbers in config/difficulty.ts.
+ */
+export const TUNING = {
+  /** Extra speed (m/s) gained over speedRampSeconds */
+  maxExtraSpeed: 10,
+  speedRampSeconds: 150,
+  /** Seconds between traffic spawns, start → hardest */
+  spawnStart: 1.5,
+  spawnMin: 0.7,
+  spawnRampSeconds: 180,
+  /** A full tank lasts about this long at average speed */
+  tankSeconds: 120,
+  /** Seconds between fuel cans (sooner when the tank is low) */
+  fuelEvery: [22, 34] as [number, number],
+  /** Rickshaws/wagons only brake or cut in at least this far ahead (m), so you can react */
+  surpriseMinAhead: 30,
+  /** Hitboxes as a share of the model's width: grazes count as near misses, not crashes */
+  npcHitWidth: 0.78,
+  bikeHitWidth: 0.85,
+  /** Gap (m) past the hitbox that still counts as a near miss */
+  nearMissGap: 0.6,
+  /** Sideways speed (m/s) at full steer, and how fast you reach it */
+  steerSpeed: 5.2,
+  steerResponse: 14,
+}
 
 function pick<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)]!
@@ -157,6 +184,7 @@ export class ThreeRide {
   private speed = BASE_SPEED
   private playerX: number = LANES[1]
   private lean = 0
+  private steerVel = 0
   private bump = 0 // vertical jolt (speedbreaker)
   private jolt = 0 // roll jolt (pothole)
   private shake = 0
@@ -173,6 +201,9 @@ export class ThreeRide {
   private milkSlowUntil = 0
   private stallUntil = 0
   private nearMissCd = 0
+  /** What cost each dent, and why the run ended — for tuning */
+  private dentLog: string[] = []
+  private endReason = ''
 
   // Spawning & events
   private elapsed = 0
@@ -180,6 +211,7 @@ export class ThreeRide {
   private coinAcc = 0
   private hazAcc = 0
   private pupAcc = 0
+  private fuelAcc = 25
   private hudAcc = 0
   private eidUntil = 0
   private nextEidAt = DIFFICULTY.eidModeIntervalMs
@@ -263,6 +295,40 @@ export class ThreeRide {
     // A little traffic so the road isn't empty at the start
     for (let i = 0; i < 5; i++) this.spawnNpc(-30 - i * 22, i === 0 ? 'rickshaw' : undefined)
     this.raf = requestAnimationFrame(this.loop)
+  }
+
+  /** Snapshot of the current run, for tuning and debugging. */
+  runStats() {
+    return {
+      seconds: this.elapsed,
+      score: this.score,
+      over: this.gameOver,
+      endReason: this.endReason,
+      dentLog: [...this.dentLog],
+      coins: this.runCoins,
+      fuel: this.fuel,
+    }
+  }
+
+  /** Fresh run in the same scene, without reloading models (used by the tuning bot). */
+  resetRun() {
+    for (const e of this.entities) this.release(e)
+    this.entities = []
+    if (this.police) this.release(this.police)
+    this.police = null
+    if (this.naka) this.scene.remove(this.naka.group)
+    this.naka = null
+    this.world.setNight(false)
+    Object.assign(this, {
+      gameOver: false, paused: false, speed: BASE_SPEED, playerX: LANES[1], lean: 0, steerVel: 0, bump: 0, jolt: 0, shake: 0,
+      distance: 0, score: 0, bonus: 0, runCoins: 0, fuel: DIFFICULTY.maxFuel, dents: DIFFICULTY.maxDents,
+      hasHelmet: false, now: 0, invulnUntil: 0, turboUntil: 0, milkSlowUntil: 0, stallUntil: 0, nearMissCd: 0,
+      dentLog: [], endReason: '', elapsed: 0, spawnAcc: 0, coinAcc: 0, hazAcc: 0, pupAcc: 0, fuelAcc: 25, hudAcc: 0,
+      eidUntil: 0, nextEidAt: DIFFICULTY.eidModeIntervalMs, loadShedUntil: 0, wrongWayWarnUntil: 0,
+      chasing: false, chaseUntil: 0,
+      nextNakaAt: rand(DIFFICULTY.nakaIntervalMin, DIFFICULTY.nakaIntervalMax),
+    })
+    for (let i = 0; i < 5; i++) this.spawnNpc(-30 - i * 22, i === 0 ? 'rickshaw' : undefined)
   }
 
   // ================================================================ input
@@ -436,9 +502,7 @@ export class ThreeRide {
     if (type === 'wrongway') {
       // Faces you, riding against traffic
       e.root.rotation.y = Math.PI
-      this.wrongWayWarnUntil = this.now + 1.4
-      this.shake = Math.max(this.shake, 0.25)
-      void hapticMedium()
+      e.nearMissDone = false
     } else if (type === 'goat') {
       // Bakra wanders across the road from one side
       e.crossDir = Math.random() < 0.5 ? 1 : -1
@@ -469,9 +533,8 @@ export class ThreeRide {
   }
 
   private spawnLogic(dt: number) {
-    const t = Math.min(1, this.elapsed / DIFFICULTY.spawnRampSeconds)
-    const interval =
-      (DIFFICULTY.spawnIntervalStart + (DIFFICULTY.spawnIntervalMin - DIFFICULTY.spawnIntervalStart) * t) / 1000
+    const t = Math.min(1, this.elapsed / TUNING.spawnRampSeconds)
+    const interval = TUNING.spawnStart + (TUNING.spawnMin - TUNING.spawnStart) * t
     this.spawnAcc += dt
     if (this.spawnAcc >= interval) {
       this.spawnAcc = 0
@@ -491,7 +554,13 @@ export class ThreeRide {
     this.pupAcc += dt
     if (this.pupAcc > 2) {
       this.pupAcc = 0
-      if (Math.random() < DIFFICULTY.powerUpChancePerSec) this.spawnPickup(pick(['poyon', 'fuel', 'helmet'] as const))
+      if (Math.random() < DIFFICULTY.powerUpChancePerSec) this.spawnPickup(pick(['poyon', 'helmet'] as const))
+    }
+    // Fuel cans come regularly, a bit sooner when you're running low
+    this.fuelAcc -= dt * (this.fuel < 35 ? 1.6 : 1)
+    if (this.fuelAcc <= 0) {
+      this.fuelAcc = rand(...TUNING.fuelEvery)
+      this.spawnPickup('fuel')
     }
 
     if (!this.naka && !this.chasing && this.now * 1000 >= this.nextNakaAt) this.spawnNaka()
@@ -580,7 +649,8 @@ export class ThreeRide {
     const bike = BIKES[useGameStore.getState().selectedBike]
 
     // ---- speed
-    let target = (BASE_SPEED + Math.min(MAX_EXTRA_SPEED, this.elapsed * DIFFICULTY.speedRampPerSec * (BASE_SPEED / DIFFICULTY.baseSpeed))) * bike.speedMul
+    const ramp = Math.min(1, this.elapsed / TUNING.speedRampSeconds)
+    let target = (BASE_SPEED + TUNING.maxExtraSpeed * ramp * (2 - ramp)) * bike.speedMul
     if (this.now < this.turboUntil) target *= 1.5
     else if (this.turboUntil > 0 && this.now < this.turboUntil + 1.5) target *= 0.7 // POYON gum
     if (this.now < this.milkSlowUntil) target *= 0.55
@@ -598,8 +668,10 @@ export class ThreeRide {
 
     // ---- steering, lean, bumps
     const steerInput = (c.right ? 1 : 0) - (c.left ? 1 : 0)
-    this.playerX = THREE.MathUtils.clamp(this.playerX + steerInput * 3.6 * dt, -PLAYER_X_LIMIT, PLAYER_X_LIMIT)
-    this.lean = THREE.MathUtils.lerp(this.lean, -steerInput * 0.16, 1 - Math.exp(-6 * dt))
+    // Quick but not instant: lateral speed eases in so taps make small corrections
+    this.steerVel = THREE.MathUtils.lerp(this.steerVel, steerInput * TUNING.steerSpeed, 1 - Math.exp(-TUNING.steerResponse * dt))
+    this.playerX = THREE.MathUtils.clamp(this.playerX + this.steerVel * dt, -PLAYER_X_LIMIT, PLAYER_X_LIMIT)
+    this.lean = THREE.MathUtils.lerp(this.lean, (-this.steerVel / TUNING.steerSpeed) * 0.17, 1 - Math.exp(-8 * dt))
     this.bump = Math.max(0, this.bump - dt * 0.4)
     this.jolt *= Math.exp(-8 * dt)
     this.shake = Math.max(0, this.shake - dt)
@@ -627,11 +699,27 @@ export class ThreeRide {
     this.updatePolice(dt)
 
     // ---- fuel, score, HUD
-    this.fuel = Math.max(0, this.fuel - DIFFICULTY.fuelDrainPerSec * 0.6 * (this.speed / BASE_SPEED) * dt)
+    const avgSpeed = BASE_SPEED + TUNING.maxExtraSpeed * 0.6
+    this.fuel = Math.max(0, this.fuel - (DIFFICULTY.maxFuel / TUNING.tankSeconds) * (this.speed / avgSpeed) * dt)
     this.score = Math.floor(this.distance / 2) + this.runCoins * 5 + this.bonus
-    if (this.fuel <= 0) this.endRun()
+    if (this.fuel <= 0) this.endRun('fuel')
 
+    // Wrong-way bike: warn (with a buzz) once it's close enough to matter
+    for (const e of this.entities) {
+      if (e.type !== 'wrongway' || e.root.position.z < -75 || e.root.position.z > -8) continue
+      if (this.wrongWayWarnUntil < this.now) {
+        this.shake = Math.max(this.shake, 0.2)
+        void hapticMedium()
+      }
+      this.wrongWayWarnUntil = this.now + 0.4
+    }
     this.overlay.setWrongWay(this.now < this.wrongWayWarnUntil)
+    // Sense of speed: the view widens as you go faster and on Poyon turbo
+    const fov = 66 + THREE.MathUtils.clamp((this.speed - BASE_SPEED) * 0.55, -4, 10)
+    if (Math.abs(this.camera.fov - fov) > 0.05) {
+      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, fov, 1 - Math.exp(-3 * dt))
+      this.camera.updateProjectionMatrix()
+    }
     this.overlay.setSiren(this.chasing ? (Math.floor(this.now * 7) % 2 === 0 ? 'red' : 'blue') : null)
 
     this.hudAcc += dt
@@ -668,11 +756,11 @@ export class ThreeRide {
 
       const z = r.position.z
       const dx = Math.abs(r.position.x - this.playerX)
-      const bikeHalf = PLAYER_HALF_WIDTH * BIKES[useGameStore.getState().selectedBike].hitboxScale
+      const bikeHalf = PLAYER_HALF_WIDTH * TUNING.bikeHitWidth * BIKES[useGameStore.getState().selectedBike].hitboxScale
       const overlapZ = Math.abs(z) < e.halfL + 0.4
 
       if (overlapZ) {
-        if (e.cat === 'npc' && dx < e.halfW * 0.9 + bikeHalf) {
+        if (e.cat === 'npc' && dx < e.halfW * TUNING.npcHitWidth + bikeHalf) {
           this.hitNpc(e)
         } else if (e.cat === 'hazard' && (e.type === 'speedbreaker' || dx < e.halfW * 0.8 + bikeHalf)) {
           this.hitHazard(e)
@@ -688,8 +776,8 @@ export class ThreeRide {
       // Near miss: passing alongside without touching
       if (e.cat === 'npc' && !e.nearMissDone && z > 0 && z < e.halfL + 1) {
         e.nearMissDone = true
-        const gap = dx - (e.halfW + bikeHalf)
-        if (gap > 0 && gap < 0.55 && this.now > this.nearMissCd) {
+        const gap = dx - (e.halfW * TUNING.npcHitWidth + bikeHalf)
+        if (gap > 0 && gap < TUNING.nearMissGap && this.now > this.nearMissCd) {
           this.nearMissCd = this.now + 1.5
           this.bonus += DIFFICULTY.nearMissBonus
           const line = Math.random() < 0.08 ? pick(RARE_POPUPS) : pick(NEAR_MISS)
@@ -724,11 +812,11 @@ export class ThreeRide {
     }
 
     // Rickshaws brake out of nowhere for a sawari; wagons cut across and stop
-    if (type === 'rickshaw' && e.stopTimer <= 0 && r.position.z < -12 && Math.random() < 0.25 * dt) {
+    if (type === 'rickshaw' && e.stopTimer <= 0 && r.position.z < -TUNING.surpriseMinAhead && Math.random() < 0.25 * dt) {
       e.stopTimer = rand(1.2, 2.2)
       this.say(e, 'Sawari!')
     }
-    if (type === 'wagon' && e.stopTimer <= 0 && r.position.z < -15 && Math.random() < 0.18 * dt) {
+    if (type === 'wagon' && e.stopTimer <= 0 && r.position.z < -TUNING.surpriseMinAhead && Math.random() < 0.18 * dt) {
       e.lane = Math.floor(Math.random() * LANES.length)
       e.targetX = LANES[e.lane]
       e.stopTimer = 1.5
@@ -816,16 +904,18 @@ export class ThreeRide {
     this.speed *= 0.45
     // Knock it aside so we don't hit it twice
     e.targetX = e.root.position.x + (e.root.position.x >= this.playerX ? 1.6 : -1.6)
-    this.takeDent()
+    this.takeDent(e.type)
   }
 
-  private takeDent() {
+  private takeDent(source: string) {
+    this.dentLog.push(source)
+    this.overlay.splash('rgba(255,0,60,0.5)')
     this.dents -= 1
     this.invulnUntil = this.now + DIFFICULTY.invulnMs / 1000
     this.shake = 0.45
     hornSystem.playCrash(this.vol())
     void hapticHeavy()
-    if (this.dents <= 0) this.endRun()
+    if (this.dents <= 0) this.endRun('dents')
   }
 
   private hitHazard(e: Entity) {
@@ -843,7 +933,7 @@ export class ThreeRide {
       case 'gutter':
         if (this.now >= this.invulnUntil) {
           this.meme('Gutter mein gaya!')
-          this.takeDent()
+          this.takeDent('gutter')
         }
         break
       case 'puddle':
@@ -939,6 +1029,8 @@ export class ThreeRide {
         // Stopped properly: the thulla walks over
         n.state = 'waiting'
         this.speed = 0
+        // Traffic you already passed would rear-end you as you pull away
+        for (const e of this.entities) if (e.cat === 'npc' && e.root.position.z > -8) this.release(e)
         useGameStore.getState().setScreen('naka')
         EventBus.emit('naka-choice')
       }
@@ -1046,7 +1138,7 @@ export class ThreeRide {
     useGameStore.getState().spendCoins(Math.min(50, useGameStore.getState().totalCoins))
     this.endChase(false)
     this.invulnUntil = 0
-    this.takeDent()
+    this.takeDent('police')
   }
 
   private escapeChase() {
@@ -1056,9 +1148,10 @@ export class ThreeRide {
 
   // ================================================================ end
 
-  private endRun() {
+  private endRun(reason: string) {
     if (this.gameOver) return
     this.gameOver = true
+    this.endReason = reason
     this.world.setNight(false)
     const store = useGameStore.getState()
     const line = localize(pick(GAME_OVER_LINES), this.lang())

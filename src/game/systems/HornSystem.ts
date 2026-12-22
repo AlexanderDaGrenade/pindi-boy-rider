@@ -20,6 +20,8 @@ function envelope(
   release: number,
 ) {
   const now = ctx.currentTime
+  // Exponential ramps throw on 0 — a muted volume setting must not crash the game
+  volume = Math.max(0.0001, volume)
   gain.gain.setValueAtTime(0.0001, now)
   gain.gain.exponentialRampToValueAtTime(volume, now + attack)
   gain.gain.setValueAtTime(volume, now + attack + hold)
@@ -83,7 +85,7 @@ const HORNS: HornDef[] = [
       osc2.connect(gain)
       gain.connect(ctx.destination)
       gain.gain.setValueAtTime(0.0001, now)
-      gain.gain.exponentialRampToValueAtTime(vol * 0.35, now + 0.05)
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, vol * 0.35), now + 0.05)
       gain.gain.setValueAtTime(vol * 0.35, now + 0.55)
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.85)
       osc.start()
@@ -185,7 +187,7 @@ export class HornSystem {
     osc.connect(gain)
     gain.connect(ctx.destination)
     gain.gain.setValueAtTime(0.0001, now)
-    gain.gain.exponentialRampToValueAtTime(volume * 0.3, now + 0.02)
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, volume * 0.3), now + 0.02)
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.4)
     osc.start()
     osc.stop(now + 0.45)

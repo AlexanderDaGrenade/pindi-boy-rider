@@ -39,6 +39,9 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 4537,
+    // Let phones on the same Wi-Fi use the Mac's Bonjour name (e.g. http://my-mac.local:4540),
+    // which survives the router handing out a new IP address
+    allowedHosts: ['.local'],
   },
   build: {
     target: 'es2020',

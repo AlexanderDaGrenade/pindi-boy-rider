@@ -63,7 +63,7 @@ for (let run = 0; run < cfg.runs; run++) {
     } else if (!R.naka) nakaPlan = null
     const nakaStop = nakaPlan === 'stop' && R.naka && R.naka.state === 'approach' && R.nakaGateZ() > -40
     const dx = target - R.playerX
-    R.touch = { left: dx < -0.12, right: dx > 0.12, brake: brake || nakaStop, horn: false }
+    R.touch = { left: dx < -0.12, right: dx > 0.12, brake: brake || nakaStop, horn: false, race: !(brake || nakaStop) }
     R.update(cfg.dt)
     if (R.naka && R.naka.state === 'waiting' && !R.__resolving) {
       const r = Math.random()

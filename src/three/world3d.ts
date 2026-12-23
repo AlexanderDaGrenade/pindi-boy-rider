@@ -62,9 +62,11 @@ function makeGrassTexture(): THREE.CanvasTexture {
   return t
 }
 
+const HILL_DAY = new THREE.Color(0x6f9a8c)
 const DAY = {
   sky: new THREE.Color(0x9fd4f0),
-  fog: new THREE.Color(0xcfe6f2),
+  // Same as the sky, so distance fades into the sky instead of a white wall
+  fog: new THREE.Color(0x9fd4f0),
   hemi: 1.6,
   sun: 2.2,
 }
@@ -89,11 +91,12 @@ export class World3D {
   private night = 0 // 0 day … 1 full load-shedding dark
   private nightTarget = 0
   private scene: THREE.Scene
+  private hillMat = new THREE.MeshBasicMaterial({ color: HILL_DAY.clone(), fog: false })
 
   constructor(scene: THREE.Scene, bike: THREE.Object3D) {
     this.scene = scene
     scene.background = DAY.sky.clone()
-    this.fog = new THREE.Fog(DAY.fog.clone(), 45, 150)
+    this.fog = new THREE.Fog(DAY.fog.clone(), 55, 170)
     scene.fog = this.fog
 
     this.hemi = new THREE.HemisphereLight(0xdff2ff, 0x6b5a3a, DAY.hemi)
@@ -127,11 +130,12 @@ export class World3D {
     flat(new THREE.PlaneGeometry(ROAD_HALF * 2, ROAD_LEN), new THREE.MeshLambertMaterial({ map: this.roadTex }), 0, -1)
 
     // Distant Margalla-ish hills
-    const hillMat = new THREE.MeshLambertMaterial({ color: 0x5f7f58 })
-    for (let i = 0; i < 9; i++) {
-      const hill = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 6), hillMat)
-      hill.scale.set(30 + Math.random() * 30, 10 + Math.random() * 12, 12)
-      hill.position.set(-120 + i * 30, 0, -200)
+    // Hazy blue-green ridge on the horizon; skips fog so it reads as distant hills, not a cloud
+    const hillMat = this.hillMat
+    for (let i = 0; i < 11; i++) {
+      const hill = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), hillMat)
+      hill.scale.set(28 + Math.random() * 26, 6 + Math.random() * 8, 10)
+      hill.position.set(-160 + i * 32, -0.5, -205)
       scene.add(hill)
     }
   }
@@ -230,8 +234,9 @@ export class World3D {
       const n = this.night
       ;(this.scene.background as THREE.Color).copy(DAY.sky).lerp(NIGHT.sky, n)
       this.fog.color.copy(DAY.fog).lerp(NIGHT.fog, n)
-      this.fog.near = 45 - 30 * n
-      this.fog.far = 150 - 95 * n
+      this.fog.near = 55 - 40 * n
+      this.fog.far = 170 - 115 * n
+      this.hillMat.color.copy(HILL_DAY).lerp(NIGHT.sky, n * 0.9)
       this.hemi.intensity = DAY.hemi + (NIGHT.hemi - DAY.hemi) * n
       this.sun.intensity = DAY.sun + (NIGHT.sun - DAY.sun) * n
       this.headlight.intensity = 60 * n

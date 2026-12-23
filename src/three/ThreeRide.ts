@@ -41,7 +41,7 @@ import { Cockpit3D } from './cockpit3d'
  * Anything ahead has a negative z. Units are metres and seconds.
  */
 
-type Controls = { left: boolean; right: boolean; brake: boolean; horn: boolean }
+type Controls = { left: boolean; right: boolean; brake: boolean; horn: boolean; race?: boolean }
 
 type NpcType =
   | 'mehran'
@@ -154,6 +154,13 @@ export const TUNING = {
   /** Sideways speed (m/s) at full steer, and how fast you reach it */
   steerSpeed: 5.2,
   steerResponse: 14,
+  /** Throttle (race) acceleration, m/s² */
+  accel: 3.4,
+  /** Slowing when neither race nor brake is held, m/s² */
+  coastDecel: 1.1,
+  /** Brake deceleration from first touch → fully pressed (m/s²), and time to fully press */
+  brakeDecel: [3, 8.5] as [number, number],
+  brakeRampSeconds: 0.6,
 }
 
 function pick<T>(arr: readonly T[]): T {
@@ -236,7 +243,8 @@ export class ThreeRide {
   private policeMats: THREE.MeshLambertMaterial[] = []
 
   // Input
-  private touch: Controls = { left: false, right: false, brake: false, horn: false }
+  private touch: Controls = { left: false, right: false, brake: false, horn: false, race: false }
+  private brakeHeld = 0
   private keys = new Set<string>()
   private hornLatched = false
 
@@ -325,7 +333,7 @@ export class ThreeRide {
     this.naka = null
     this.world.setNight(false)
     Object.assign(this, {
-      gameOver: false, paused: false, speed: BASE_SPEED, playerX: LANES[1], lean: 0, steerVel: 0, bump: 0, jolt: 0, shake: 0,
+      gameOver: false, paused: false, speed: BASE_SPEED, playerX: LANES[1], lean: 0, steerVel: 0, brakeHeld: 0, bump: 0, jolt: 0, shake: 0,
       distance: 0, score: 0, bonus: 0, runCoins: 0, fuel: DIFFICULTY.maxFuel, dents: DIFFICULTY.maxDents,
       hasHelmet: false, now: 0, invulnUntil: 0, turboUntil: 0, milkSlowUntil: 0, stallUntil: 0, nearMissCd: 0,
       dentLog: [], endReason: '', elapsed: 0, spawnAcc: 0, coinAcc: 0, hazAcc: 0, pupAcc: 0, fuelAcc: 25, hudAcc: 0,
@@ -379,6 +387,7 @@ export class ThreeRide {
       right: this.touch.right || k.has('arrowright') || k.has('d'),
       brake: this.touch.brake || k.has(' '),
       horn: this.touch.horn || k.has('h'),
+      race: !!this.touch.race || k.has('arrowup') || k.has('w'),
     }
   }
 
@@ -669,11 +678,22 @@ export class ThreeRide {
     }
     if (this.now < this.stallUntil) target *= 0.1
     if (c.brake) {
-      target *= DIFFICULTY.brakeFactor / Math.max(0.5, bike.brakeMul)
-      if (this.speed > 10 && Math.random() < 0.05) hornSystem.playScreech(this.vol())
+      // Brakes bite progressively: gentle at first, firm after ~0.6 s held
+      this.brakeHeld = Math.min(1, this.brakeHeld + dt / TUNING.brakeRampSeconds)
+      const decel = (TUNING.brakeDecel[0] + (TUNING.brakeDecel[1] - TUNING.brakeDecel[0]) * this.brakeHeld) * bike.brakeMul
+      this.speed = Math.max(0, this.speed - decel * dt)
+      if (this.speed > 10 && this.brakeHeld > 0.8 && Math.random() < 0.03) hornSystem.playScreech(this.vol())
+    } else {
+      this.brakeHeld = 0
+      if (c.race && this.now >= this.stallUntil) {
+        // Throttle: pull up to the road's current pace (faster when turbo), ease off if above it
+        const d = target - this.speed
+        this.speed += d > 0 ? Math.min(d, TUNING.accel * dt) : Math.max(d, -2 * dt)
+      } else {
+        // Off the throttle: engine braking and drag
+        this.speed = Math.max(0, this.speed - TUNING.coastDecel * dt)
+      }
     }
-    const rate = c.brake ? 9 * bike.brakeMul : 2.5
-    this.speed += THREE.MathUtils.clamp(target - this.speed, -rate * dt * 2, rate * dt)
 
     // ---- steering, lean, bumps
     const steerInput = (c.right ? 1 : 0) - (c.left ? 1 : 0)
@@ -713,7 +733,7 @@ export class ThreeRide {
 
     // ---- fuel, score, HUD
     const avgSpeed = BASE_SPEED + TUNING.maxExtraSpeed * 0.6
-    this.fuel = Math.max(0, this.fuel - (DIFFICULTY.maxFuel / TUNING.tankSeconds) * (this.speed / avgSpeed) * dt)
+    this.fuel = Math.max(0, this.fuel - (DIFFICULTY.maxFuel / TUNING.tankSeconds) * (0.2 + 0.8 * (this.speed / avgSpeed)) * dt)
     this.score = Math.floor(this.distance / 2) + this.runCoins * 5 + this.bonus
     if (this.fuel <= 0) this.endRun('fuel')
 
@@ -849,6 +869,8 @@ export class ThreeRide {
 
     const b = e.body
     const p = e.phase
+    // Each case sets its own sway; start level so nothing builds up frame after frame
+    if (b) b.rotation.z = 0
     switch (type) {
       case 'rickshaw':
         if (b) {
@@ -902,7 +924,8 @@ export class ThreeRide {
         }
     }
     // Lean into lane changes
-    if (b && type !== 'goat') b.rotation.z += (e.targetX - r.position.x) * -0.02
+    // Gentle body roll into lane changes (a few degrees at most)
+    if (b && type !== 'goat') b.rotation.z += THREE.MathUtils.clamp((e.targetX - r.position.x) * -0.03, -0.05, 0.05)
   }
 
   // ================================================================ hits & pickups

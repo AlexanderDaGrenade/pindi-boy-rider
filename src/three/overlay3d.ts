@@ -16,6 +16,8 @@ export class Overlay3D {
   private sirenL: HTMLDivElement
   private sirenR: HTMLDivElement
   private splashEl: HTMLDivElement
+  private speedLines: HTMLDivElement
+  private speedLinesOn = -1
   private bubbles: HTMLDivElement[] = []
   private fpsFrames = 0
   private fpsAcc = 0
@@ -69,6 +71,20 @@ export class Overlay3D {
     this.sirenL = edge('left')
     this.sirenR = edge('right')
 
+    // Speed streaks at the screen edges: a radial mask over thin conic stripes
+    this.speedLines = document.createElement('div')
+    css(this.speedLines, {
+      position: 'absolute',
+      inset: '-10%',
+      opacity: '0',
+      transition: 'opacity 300ms',
+      background:
+        'repeating-conic-gradient(from 0deg at 50% 46%, rgba(255,255,255,0.0) 0deg 3deg, rgba(255,255,255,0.55) 3deg 3.4deg, rgba(255,255,255,0) 3.4deg 7deg)',
+      maskImage: 'radial-gradient(circle at 50% 46%, transparent 38%, black 75%)',
+      webkitMaskImage: 'radial-gradient(circle at 50% 46%, transparent 38%, black 75%)',
+    } as Partial<CSSStyleDeclaration>)
+    this.root.appendChild(this.speedLines)
+
     this.splashEl = document.createElement('div')
     css(this.splashEl, { position: 'absolute', inset: '0', opacity: '0', transition: 'opacity 700ms ease-out' })
     this.root.appendChild(this.splashEl)
@@ -99,6 +115,19 @@ export class Overlay3D {
   setWrongWay(on: boolean) {
     const o = on ? '1' : '0'
     if (this.wrongWay.style.opacity !== o) this.wrongWay.style.opacity = o
+  }
+
+  /** 0 = off, 1 = full turbo streaks. Flickers slightly so the streaks feel like they rush past. */
+  setSpeedLines(strength: number) {
+    const q = Math.round(strength * 10) / 10
+    if (q <= 0) {
+      if (this.speedLinesOn !== 0) this.speedLines.style.opacity = '0'
+      this.speedLinesOn = 0
+      return
+    }
+    this.speedLinesOn = q
+    this.speedLines.style.opacity = String(q * (0.75 + Math.random() * 0.25))
+    this.speedLines.style.transform = `rotate(${Math.random() * 6}deg)`
   }
 
   setSiren(color: 'red' | 'blue' | null) {

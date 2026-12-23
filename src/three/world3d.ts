@@ -214,7 +214,8 @@ export class World3D {
     for (const p of this.props) {
       if (!p.root.visible) continue
       p.root.position.z += move
-      if (p.root.position.z > 20) p.root.visible = false
+      // Recycled once well behind the bike, out of the mirrors' range
+      if (p.root.position.z > 45) p.root.visible = false
       else farthest = Math.min(farthest, p.root.position.z)
     }
     if (farthest > -150) this.placeNextProp(farthest - (14 + Math.random() * 12))

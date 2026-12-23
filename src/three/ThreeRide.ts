@@ -29,6 +29,7 @@ import {
 import { findWheels, loadModels, ownMaterials, type ModelLibrary, type ModelName } from './models3d'
 import { LANES, ROAD_HALF, World3D } from './world3d'
 import { Overlay3D } from './overlay3d'
+import { Cockpit3D } from './cockpit3d'
 
 /**
  * The 3D ride: Blender models (glTF) on a Three.js road, seen from the
@@ -120,7 +121,8 @@ type Entity = {
 }
 
 const SPAWN_Z = -150
-const DESPAWN_Z = 14
+/** Keep things alive this far behind you so they don't pop out of the mirrors */
+const DESPAWN_Z = 45
 const PLAYER_HALF_WIDTH = 0.35
 const PLAYER_X_LIMIT = 3.3
 /** 2D tuning is in px/s; this maps its base speed (220) to ~14 m/s (50 km/h) */
@@ -171,6 +173,8 @@ export class ThreeRide {
   private steer: THREE.Object3D | null = null
   private world: World3D
   private overlay: Overlay3D
+  private cockpitFx: Cockpit3D | null = null
+  private dtAvg = 1 / 60
   private lib: ModelLibrary = new Map()
   private pools = new Map<string, Entity[]>()
   private entities: Entity[] = []
@@ -272,6 +276,7 @@ export class ThreeRide {
       this.cockpit = cockpit
       this.bike.add(cockpit)
       this.steer = cockpit.getObjectByName('steer') ?? null
+      this.cockpitFx = new Cockpit3D(this.bike, this.steer)
     }
     this.world.initProps(this.lib)
     this.overlay.setStatus('')
@@ -634,9 +639,13 @@ export class ThreeRide {
     const dt = Math.min(0.05, (t - this.last) / 1000)
     this.last = t
     this.overlay.tickFps(dt)
+    // Slower phone: refresh the mirrors less often before anything else suffers
+    this.dtAvg += (dt - this.dtAvg) * 0.05
+    if (this.cockpitFx) this.cockpitFx.mirrorEvery = this.dtAvg > 1 / 40 ? 6 : 3
     if (this.running && !this.paused && !this.gameOver && this.naka?.state !== 'waiting') {
       this.update(dt)
     }
+    this.cockpitFx?.renderMirrors(this.renderer, this.scene)
     this.renderer.render(this.scene, this.camera)
     this.overlay.drawBubbles(this.entities, this.camera, this.renderer.domElement, this.now)
   }
@@ -682,6 +691,10 @@ export class ThreeRide {
       Math.sin(this.bump * 40) * this.bump * 6 +
       (this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.12 : 0)
     this.bike.rotation.z = this.lean + Math.sin(t * 40) * this.jolt
+    // The rider's head stays a bit more level than the bike; the road buzzes more at speed
+    const buzz = Math.max(0, this.speed - 8) * 0.00012
+    this.camera.rotation.z = -this.lean * 0.35 + (Math.random() - 0.5) * buzz
+    this.camera.rotation.x = -0.13 + (Math.random() - 0.5) * buzz
     if (this.steer) {
       this.steer.rotation.y = THREE.MathUtils.lerp(this.steer.rotation.y, -steerInput * 0.14, 1 - Math.exp(-10 * dt))
     }
@@ -720,6 +733,8 @@ export class ThreeRide {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, fov, 1 - Math.exp(-3 * dt))
       this.camera.updateProjectionMatrix()
     }
+    this.cockpitFx?.setSpeed(this.speed * 3.6, this.now < this.turboUntil, this.fuel < 25)
+    this.overlay.setSpeedLines(this.now < this.turboUntil ? 1 : THREE.MathUtils.clamp((this.speed - 22) / 8, 0, 0.5))
     this.overlay.setSiren(this.chasing ? (Math.floor(this.now * 7) % 2 === 0 ? 'red' : 'blue') : null)
 
     this.hudAcc += dt
@@ -1194,5 +1209,6 @@ export class ThreeRide {
     this.renderer.dispose()
     this.renderer.domElement.remove()
     this.overlay.destroy()
+    this.cockpitFx?.destroy()
   }
 }

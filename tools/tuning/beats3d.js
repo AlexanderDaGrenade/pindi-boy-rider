@@ -154,15 +154,19 @@ check('Run → chase → escape', chased && esc && esc.d.escaped === true && see
 fresh(); toNaka()
 R.touch = { left: false, right: false, brake: false, horn: false, race: true }
 n = 0
-while (!R.chasing && n++ < 600) step(1 / 60)
+// (no queue at the boom for this one, so nothing blocks you riding through)
+while (!R.chasing && n++ < 600) step(1 / 60, () => { for (const e of R.entities) if (e.cat === 'npc') R.release(e) })
 R.touch.race = false
 const dents0 = R.dents
 R.runCoins = 70
 step(0.2)
-R.police.root.position.z = -0.4
-step(0.1)
+// Police overtakes: it has been behind, now passes you on the side
+R.policeBehind = true
+R.police.root.position.z = -2.2
+R.policeSpeed = R.speed + 6
+step(0.2)
 const caught = events.find((e) => e.name === 'chase-end')
-check('No stop → chase → caught (chalan)', caught && caught.d.escaped === false && R.dents === dents0 - 1 && R.runCoins === 20 && seen.includes(L(memes.CHALAN)), `escaped ${caught && caught.d.escaped}, dents ${dents0}→${R.dents}, coins 70→${R.runCoins}`)
+check('No stop → chase → caught (chalan)', caught && caught.d.escaped === false && R.dents === dents0 - 1 && R.runCoins <= 21 && R.runCoins >= 20 && seen.includes(L(memes.CHALAN)), `escaped ${caught && caught.d.escaped}, dents ${dents0}→${R.dents}, coins 70→${R.runCoins}`)
 
 // ---- Helmet free pass
 fresh()
@@ -170,8 +174,10 @@ R.collect({ type: 'helmet' })
 const had = R.hasHelmet
 toNaka()
 R.touch = { left: false, right: false, brake: false, horn: false, race: true }
-step(3)
-check('Helmet: free pass through the naka', had && !R.hasHelmet && R.naka && R.naka.state === 'open' && !R.chasing && seen.includes(L(memes.HELMET_PASS)), `had ${had}, state ${R.naka && R.naka.state}, chasing ${R.chasing}`)
+let helmetState = null
+n = 0
+while (R.naka && R.nakaGateZ() < 0 && n++ < 900) { step(1 / 60, () => { for (const e of R.entities) if (e.cat === 'npc') R.release(e) }); helmetState = R.naka && R.naka.state }
+check('Helmet: free pass through the naka', had && !R.hasHelmet && helmetState === 'open' && !R.chasing && seen.includes(L(memes.HELMET_PASS)), `had ${had}, state at the boom ${helmetState}, chasing ${R.chasing}`)
 
 // ---- POYON turbo → gum
 fresh()

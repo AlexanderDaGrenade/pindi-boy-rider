@@ -17,7 +17,6 @@ import {
   LOAD_SHEDDING,
   NAKA_BANNER,
   NEAR_MISS,
-  ONE_WHEEL,
   PETROL_PRICE,
   POLICE_CATCH,
   POYON_GUM,
@@ -118,12 +117,17 @@ type Entity = {
   crossDir: number
   bubble: string | null
   bubbleUntil: number
+  /** Naka: waved through the checkpoint by the police */
+  waved: boolean
+  nakaWait: number
 }
 
 const SPAWN_Z = -150
 /** Keep things alive this far behind you so they don't pop out of the mirrors */
 const DESPAWN_Z = 45
 const PLAYER_HALF_WIDTH = 0.35
+/** Half the bike's length (m): the bike body runs from z = -0.85 to +0.85 */
+const BIKE_HALF_L = 0.85
 const PLAYER_X_LIMIT = 3.3
 /** 2D tuning is in px/s; this maps its base speed (220) to ~14 m/s (50 km/h) */
 const BASE_SPEED = 14
@@ -133,9 +137,6 @@ const BASE_SPEED = 14
  * average run; the 2D game keeps its own numbers in config/difficulty.ts.
  */
 export const TUNING = {
-  /** Extra speed (m/s) gained over speedRampSeconds */
-  maxExtraSpeed: 10,
-  speedRampSeconds: 150,
   /** Seconds between traffic spawns, start → hardest */
   spawnStart: 1.5,
   spawnMin: 0.7,
@@ -144,6 +145,9 @@ export const TUNING = {
   tankSeconds: 120,
   /** Seconds between fuel cans (sooner when the tank is low) */
   fuelEvery: [22, 34] as [number, number],
+  /** Police bike: top speed a bit above the bike's, so traffic and braking decide the chase */
+  policeTopSpeed: 29,
+  policeAccel: 6.5,
   /** Rickshaws/wagons only brake or cut in at least this far ahead (m), so you can react */
   surpriseMinAhead: 30,
   /** Hitboxes as a share of the model's width: grazes count as near misses, not crashes */
@@ -154,10 +158,12 @@ export const TUNING = {
   /** Sideways speed (m/s) at full steer, and how fast you reach it */
   steerSpeed: 5.2,
   steerResponse: 14,
-  /** Throttle (race) acceleration, m/s² */
-  accel: 3.4,
+  /** Bike top speed (m/s) before the garage multiplier — 27 m/s ≈ 97 km/h */
+  topSpeed: 27,
+  /** Throttle (race) acceleration from standstill, m/s² (fades toward top speed) */
+  accel: 5.5,
   /** Slowing when neither race nor brake is held, m/s² */
-  coastDecel: 1.1,
+  coastDecel: 1.4,
   /** Brake deceleration from first touch → fully pressed (m/s²), and time to fully press */
   brakeDecel: [3, 8.5] as [number, number],
   brakeRampSeconds: 0.6,
@@ -231,7 +237,6 @@ export class ThreeRide {
   private eidUntil = 0
   private nextEidAt = DIFFICULTY.eidModeIntervalMs
   private loadShedUntil = 0
-  private wrongWayWarnUntil = 0
 
   // Naka & chase
   private nextNakaAt = 0
@@ -240,7 +245,14 @@ export class ThreeRide {
     arm: THREE.Object3D | null
     state: 'approach' | 'stopping' | 'waiting' | 'open' | 'smashed'
     armTarget: number
+    /** The one lane the cones leave open, through the boom gate */
+    openLane: number
+    cones: { x: number; z: number; knocked: number; vx: number; vz: number; spin: number }[]
+    coneMeshes: THREE.InstancedMesh[]
   } | null = null
+  private policeSpeed = 0
+  /** The police only count as catching you after they've been behind you */
+  private policeBehind = false
   private chasing = false
   private chaseUntil = 0
   private police: Entity | null = null
@@ -343,7 +355,7 @@ export class ThreeRide {
       distance: 0, score: 0, bonus: 0, runCoins: 0, fuel: DIFFICULTY.maxFuel, dents: DIFFICULTY.maxDents,
       hasHelmet: false, now: 0, invulnUntil: 0, turboUntil: 0, milkSlowUntil: 0, stallUntil: 0, nearMissCd: 0,
       dentLog: [], endReason: '', timers: [], elapsed: 0, spawnAcc: 0, coinAcc: 0, hazAcc: 0, pupAcc: 0, fuelAcc: 25, hudAcc: 0,
-      eidUntil: 0, nextEidAt: DIFFICULTY.eidModeIntervalMs, loadShedUntil: 0, wrongWayWarnUntil: 0,
+      eidUntil: 0, nextEidAt: DIFFICULTY.eidModeIntervalMs, loadShedUntil: 0,
       chasing: false, chaseUntil: 0,
       nextNakaAt: rand(DIFFICULTY.nakaIntervalMin, DIFFICULTY.nakaIntervalMax),
     })
@@ -460,6 +472,8 @@ export class ThreeRide {
         crossDir: 0,
         bubble: null,
         bubbleUntil: 0,
+        waved: false,
+        nakaWait: 0,
       }
       this.scene.add(root)
       pool.push(e)
@@ -476,6 +490,8 @@ export class ThreeRide {
     e.bubble = null
     e.stopTimer = 0
     e.reacting = 0
+    e.waved = false
+    e.nakaWait = 0
     e.phase = Math.random() * 10
     this.entities.push(e)
     return e
@@ -530,8 +546,6 @@ export class ThreeRide {
       e.targetX = e.root.position.x
       e.root.rotation.y = e.crossDir > 0 ? -Math.PI / 2 : Math.PI / 2
       e.lane = -1
-    } else if (type === 'onewheel') {
-      this.meme(ONE_WHEEL)
     }
   }
 
@@ -629,12 +643,12 @@ export class ThreeRide {
       }
       const roll = def.alwaysHonkBack ? 0.95 : Math.random()
       if (roll < 0.6 && e.type !== 'wrongway') {
+        // Moves over if there's room, otherwise stays put
         const dir = e.root.position.x < this.playerX ? -1 : 1
-        const nl = THREE.MathUtils.clamp(e.lane + dir, 0, LANES.length - 1)
-        e.lane = nl
-        e.targetX = LANES[nl]
-        e.reacting = 0.8
-        this.say(e, localize(pick(HORN_REACT_MOVE), this.lang()))
+        if (this.tryLane(e, e.lane + dir) || this.tryLane(e, e.lane - dir)) {
+          e.reacting = 0.8
+          this.say(e, localize(pick(HORN_REACT_MOVE), this.lang()))
+        }
       } else if (roll >= 0.9) {
         this.later(0.22, () => hornSystem.play(e.type === 'truck' ? 'truck' : 'rickshaw', this.vol()))
         this.say(e, localize(pick(HORN_REACT_BACK), this.lang()))
@@ -666,7 +680,6 @@ export class ThreeRide {
     }
     this.cockpitFx?.renderMirrors(this.renderer, this.scene)
     this.renderer.render(this.scene, this.camera)
-    this.overlay.drawBubbles(this.entities, this.camera, this.renderer.domElement, this.now)
   }
 
   /** One simulation step. Public so the 3D ride can be stepped from devtools. */
@@ -684,10 +697,10 @@ export class ThreeRide {
     const bike = BIKES[useGameStore.getState().selectedBike]
 
     // ---- speed
-    const ramp = Math.min(1, this.elapsed / TUNING.speedRampSeconds)
-    let target = (BASE_SPEED + TUNING.maxExtraSpeed * ramp * (2 - ramp)) * bike.speedMul
-    if (this.now < this.turboUntil) target *= 1.5
-    else if (this.turboUntil > 0 && this.now < this.turboUntil + 1.5) target *= 0.7 // POYON gum
+    // You choose your speed: race pulls toward the bike's top speed
+    let target = TUNING.topSpeed * bike.speedMul
+    if (this.now < this.turboUntil) target *= 1.35
+    else if (this.turboUntil > 0 && this.now < this.turboUntil + 1.5) target *= 0.75 // POYON gum
     if (this.now < this.milkSlowUntil) target *= 0.55
     if (bike.stallChancePerSec > 0 && this.now >= this.stallUntil && Math.random() < bike.stallChancePerSec * dt) {
       this.stallUntil = this.now + 1
@@ -703,9 +716,10 @@ export class ThreeRide {
     } else {
       this.brakeHeld = 0
       if (c.race && this.now >= this.stallUntil) {
-        // Throttle: pull up to the road's current pace (faster when turbo), ease off if above it
+        // Throttle: strong pull at low speed that fades near top speed; above it (after turbo) ease back
         const d = target - this.speed
-        this.speed += d > 0 ? Math.min(d, TUNING.accel * dt) : Math.max(d, -2 * dt)
+        const pull = TUNING.accel * Math.max(0.15, 1 - (this.speed / target) ** 2)
+        this.speed += d > 0 ? Math.min(d, pull * dt) : Math.max(d, -2.5 * dt)
       } else {
         // Off the throttle: engine braking and drag
         this.speed = Math.max(0, this.speed - TUNING.coastDecel * dt)
@@ -749,21 +763,11 @@ export class ThreeRide {
     this.updatePolice(dt)
 
     // ---- fuel, score, HUD
-    const avgSpeed = BASE_SPEED + TUNING.maxExtraSpeed * 0.6
+    const avgSpeed = TUNING.topSpeed * 0.75
     this.fuel = Math.max(0, this.fuel - (DIFFICULTY.maxFuel / TUNING.tankSeconds) * (0.2 + 0.8 * (this.speed / avgSpeed)) * dt)
     this.score = Math.floor(this.distance / 2) + this.runCoins * 5 + this.bonus
     if (this.fuel <= 0) this.endRun('fuel')
 
-    // Wrong-way bike: warn (with a buzz) once it's close enough to matter
-    for (const e of this.entities) {
-      if (e.type !== 'wrongway' || e.root.position.z < -75 || e.root.position.z > -8) continue
-      if (this.wrongWayWarnUntil < this.now) {
-        this.shake = Math.max(this.shake, 0.2)
-        void hapticMedium()
-      }
-      this.wrongWayWarnUntil = this.now + 0.4
-    }
-    this.overlay.setWrongWay(this.now < this.wrongWayWarnUntil)
     // Sense of speed: the view widens as you go faster and on Poyon turbo
     const fov = 66 + THREE.MathUtils.clamp((this.speed - BASE_SPEED) * 0.55, -4, 10)
     if (Math.abs(this.camera.fov - fov) > 0.05) {
@@ -792,10 +796,11 @@ export class ThreeRide {
   }
 
   private updateEntities(dt: number, move: number) {
+    for (const e of this.entities) if (e.active && e.cat === 'npc') this.npcBehaviour(e, dt)
+    this.followTraffic(dt)
     for (const e of this.entities) {
       if (!e.active) continue
       const r = e.root
-      if (e.cat === 'npc') this.npcBehaviour(e, dt)
       const own = e.cat === 'npc' ? e.speed : 0
       r.position.z += move - own * dt
       if (e.cat === 'npc' && e.type !== 'goat') {
@@ -814,11 +819,12 @@ export class ThreeRide {
       const z = r.position.z
       const dx = Math.abs(r.position.x - this.playerX)
       const bikeHalf = PLAYER_HALF_WIDTH * TUNING.bikeHitWidth * BIKES[useGameStore.getState().selectedBike].hitboxScale
-      const overlapZ = Math.abs(z) < e.halfL + 0.4
+      const overlapZ = Math.abs(z) < e.halfL + BIKE_HALF_L
 
       if (overlapZ) {
         if (e.cat === 'npc' && dx < e.halfW * TUNING.npcHitWidth + bikeHalf) {
-          this.hitNpc(e)
+          if (this.now >= this.invulnUntil && !this.gameOver) this.hitNpc(e)
+          this.separateFromBike(e, bikeHalf)
         } else if (e.cat === 'hazard' && (e.type === 'speedbreaker' || dx < e.halfW * 0.8 + bikeHalf)) {
           this.hitHazard(e)
           this.release(e)
@@ -851,6 +857,145 @@ export class ThreeRide {
       if (z > DESPAWN_Z || z < SPAWN_Z - 60) this.release(e)
     }
     this.entities = this.entities.filter((e) => e.active)
+    this.resolveOverlaps()
+  }
+
+  /** Footprint of a vehicle on the road (goats walk sideways, so their extents swap). */
+  private extents(e: Entity) {
+    return e.type === 'goat' ? { hw: e.halfL, hl: e.halfW } : { hw: e.halfW, hl: e.halfL }
+  }
+
+  /** Is the strip of road around x, between zFrom and zTo, free of vehicles (and the bike)? */
+  private stripFree(x: number, halfW: number, zFrom: number, zTo: number, self: Entity) {
+    for (const o of this.entities) {
+      if (o === self || !o.active || o.cat !== 'npc') continue
+      const { hw, hl } = this.extents(o)
+      const oz = o.root.position.z
+      if (oz + hl < zFrom || oz - hl > zTo) continue
+      // Where it is and where it is heading both count
+      if (Math.abs(o.root.position.x - x) < hw + halfW + 0.25 || Math.abs(o.targetX - x) < hw + halfW + 0.25) return false
+    }
+    if (Math.abs(this.playerX - x) < halfW + 0.6 && BIKE_HALF_L > zFrom && -BIKE_HALF_L < zTo) return false
+    return true
+  }
+
+  /** Change lane only into a gap. Returns true if it moved. */
+  private tryLane(e: Entity, lane: number) {
+    if (lane < 0 || lane >= LANES.length || lane === e.lane) return false
+    const z = e.root.position.z
+    const room = 4 + Math.abs(e.speed) * 0.6
+    if (!this.stripFree(LANES[lane], e.halfW, z - e.halfL - room, z + e.halfL + room, e)) return false
+    e.lane = lane
+    e.targetX = LANES[lane]
+    return true
+  }
+
+  /**
+   * Car-following: nobody drives through the vehicle in front. Each vehicle
+   * slows to keep a gap to whatever is ahead in its path: another vehicle,
+   * a goat crossing, your bike (for traffic behind you), or the naka.
+   */
+  private followTraffic(dt: number) {
+    const n = this.naka
+    const gateZ = n ? this.nakaGateZ() : 0
+    const taperZ = gateZ + 20
+    let gateBusy = false
+    if (n) for (const o of this.entities) if (o.active && o.waved && Math.abs(o.root.position.z - gateZ) < 7) gateBusy = true
+
+    for (const e of this.entities) {
+      if (!e.active || e.cat !== 'npc' || e.type === 'goat') continue
+      const ez = e.root.position.z
+      const ex = e.root.position.x
+      const dir = e.type === 'wrongway' ? 1 : -1 // direction of travel in z
+      let gap = Infinity
+      let leadSpeed = 0
+      const consider = (oz: number, ohl: number, ox: number, ohw: number, ospeed: number) => {
+        if ((oz - ez) * dir <= 0) return // not in front
+        if (Math.abs(ox - ex) > (ohw + e.halfW) * 0.9 && Math.abs(ox - e.targetX) > (ohw + e.halfW) * 0.9) return
+        const g = Math.abs(oz - ez) - ohl - e.halfL
+        if (g < gap) {
+          gap = g
+          leadSpeed = ospeed
+        }
+      }
+      for (const o of this.entities) {
+        if (o === e || !o.active || o.cat !== 'npc') continue
+        const { hw, hl } = this.extents(o)
+        // An oncoming vehicle is an obstacle you must stop for
+        const os = o.type === 'goat' ? 0 : (o.type === 'wrongway') !== (e.type === 'wrongway') ? -5 : o.speed
+        consider(o.root.position.z, hl, o.root.position.x, hw, os)
+      }
+      consider(0, BIKE_HALF_L, this.playerX, 0.45, e.type === 'wrongway' ? -5 : this.speed)
+
+      // Naka: merge into the open lane, wait at the boom, get waved through one by one
+      if (n && e.type !== 'wrongway' && ez > gateZ && ez < taperZ + 45) {
+        if (e.lane !== n.openLane) {
+          this.tryLane(e, e.lane + Math.sign(n.openLane - e.lane))
+          if (e.lane !== n.openLane) consider(taperZ, 0.3, e.targetX, 0.3, 0) // cones
+        } else if (!e.waved && n.state !== 'open' && n.state !== 'smashed') {
+          consider(gateZ + 1.2, 0, e.targetX, 0.3, 0) // stop line at the boom
+          if (ez - e.halfL - (gateZ + 1.2) < 1.5 && e.speed < 0.8) {
+            e.nakaWait += dt
+            if (e.nakaWait > 1.1 && !gateBusy && n.state !== 'waiting') {
+              e.waved = true
+              gateBusy = true
+            }
+          }
+        }
+        if (Math.abs(ez - gateZ) < 9) e.speed = Math.min(e.speed, 5) // crawl past the police
+      }
+
+      if (gap < Infinity) {
+        const safe = 2.2 + Math.max(0, e.speed) * 0.7
+        if (gap < safe) e.speed = Math.min(e.speed, Math.max(0, leadSpeed + (gap - 1.6) * 1.3))
+      }
+      if (e.type === 'wrongway' && gap < 14) {
+        // Wrong-way rider swerves around whatever is in the way, or stops
+        if (!this.tryLane(e, e.lane - 1)) this.tryLane(e, e.lane + 1)
+      }
+    }
+  }
+
+  /** Last line of defence: vehicles never overlap, whatever happened this frame. */
+  private resolveOverlaps() {
+    const list = this.entities.filter((e) => e.active && e.cat === 'npc' && e.type !== 'goat')
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i]!
+        const b = list[j]!
+        const dz = a.root.position.z - b.root.position.z
+        const minZ = a.halfL + b.halfL + 0.2
+        if (Math.abs(dz) >= minZ) continue
+        if (Math.abs(a.root.position.x - b.root.position.x) >= (a.halfW + b.halfW) * 0.9) continue
+        // Push the one behind (larger z) back so the pair just touches
+        const [front, back] = dz < 0 ? [a, b] : [b, a]
+        back.root.position.z = front.root.position.z + minZ
+        if (back.type !== 'wrongway') back.speed = Math.min(back.speed, Math.max(0, front.speed))
+      }
+    }
+  }
+
+  /** The bike and a vehicle can touch but never overlap. */
+  private separateFromBike(e: Entity, bikeHalf: number) {
+    const ez = e.root.position.z
+    const ex = e.root.position.x
+    const penZ = e.halfL + BIKE_HALF_L - Math.abs(ez)
+    const penX = e.halfW * TUNING.npcHitWidth + bikeHalf - Math.abs(ex - this.playerX)
+    if (penZ < penX + 0.15) {
+      if (ez < 0) {
+        // You ran into its back: you can't go faster than it while touching
+        e.root.position.z = -(e.halfL + BIKE_HALF_L + 0.02)
+        this.speed = Math.min(this.speed, Math.max(0, e.speed))
+      } else {
+        // It ran into you from behind
+        e.root.position.z = e.halfL + BIKE_HALF_L + 0.02
+        e.speed = Math.min(e.speed, this.speed)
+      }
+    } else {
+      // Side contact: you get pushed out
+      this.playerX = ex + Math.sign(this.playerX - ex || 1) * (e.halfW * TUNING.npcHitWidth + bikeHalf + 0.02)
+      this.steerVel = 0
+    }
   }
 
   private npcBehaviour(e: Entity, dt: number) {
@@ -861,23 +1006,17 @@ export class ThreeRide {
 
     // Random lane wander (not right on top of you)
     if (type !== 'goat' && type !== 'wrongway' && !e.reacting && r.position.z < -25 && Math.random() < 0.25 * dt) {
-      const nl = THREE.MathUtils.clamp(e.lane + (Math.random() < 0.5 ? -1 : 1), 0, LANES.length - 1)
-      if (!this.laneBusy(nl, r.position.z, 10)) {
-        e.lane = nl
-        e.targetX = LANES[nl]
-      }
+      this.tryLane(e, e.lane + (Math.random() < 0.5 ? -1 : 1))
     }
 
     // Rickshaws brake out of nowhere for a sawari; wagons cut across and stop
     if (type === 'rickshaw' && e.stopTimer <= 0 && r.position.z < -TUNING.surpriseMinAhead && Math.random() < 0.25 * dt) {
       e.stopTimer = rand(1.2, 2.2)
-      this.say(e, 'Sawari!')
     }
     if (type === 'wagon' && e.stopTimer <= 0 && r.position.z < -TUNING.surpriseMinAhead && Math.random() < 0.18 * dt) {
-      e.lane = Math.floor(Math.random() * LANES.length)
-      e.targetX = LANES[e.lane]
+      // Cuts across to pick up passengers, then stops
+      this.tryLane(e, e.lane + (Math.random() < 0.5 ? -1 : 1))
       e.stopTimer = 1.5
-      this.say(e, 'Pindi! Pindi!')
     }
     if (e.stopTimer > 0) {
       e.stopTimer -= dt
@@ -962,8 +1101,6 @@ export class ThreeRide {
       this.meme(e.type === 'truck' ? 'Dekh magar pyar se!' : e.type === 'donkey' ? 'Gadha bhi hans raha hai' : 'Oye! Dent pe dent!')
     }
     this.speed *= 0.45
-    // Knock it aside so we don't hit it twice
-    e.targetX = e.root.position.x + (e.root.position.x >= this.playerX ? 1.6 : -1.6)
     this.takeDent(e.type)
   }
 
@@ -1044,11 +1181,33 @@ export class ThreeRide {
     add('banner_ahead', 0, 0, 0, 1.4)
     add('banner_naka', 0, -55, 0, 1.4)
     const gate = add('boom_gate', 0.4, -60, 0, 1.25)
-    add('barricade', -(ROAD_HALF + 0.2), -61, 0.15, 1)
-    add('barricade', ROAD_HALF + 0.4, -61, -0.15, 1)
-    for (let i = 0; i < 6; i++) add('cone', -2.4 + i * 0.95, -50 + (i % 2) * 0.6, 0, 1)
-    add('thulla', ROAD_HALF - 0.6, -58.5, Math.PI * 0.85, 1)
-    add('thulla', -(ROAD_HALF - 0.4), -62, -Math.PI * 0.8, 1)
+    // Cones taper the road down to one open lane in front of the boom
+    const openLane = Math.random() < 0.5 ? 1 : 2
+    const ox = LANES[openLane]
+    const cones: { x: number; z: number; knocked: number; vx: number; vz: number; spin: number }[] = []
+    const line = (x0: number, z0: number, x1: number, z1: number, step: number) => {
+      const len = Math.hypot(x1 - x0, z1 - z0)
+      const k = Math.max(1, Math.round(len / step))
+      for (let i = 0; i <= k; i++) cones.push({ x: x0 + ((x1 - x0) * i) / k, z: z0 + ((z1 - z0) * i) / k, knocked: 0, vx: 0, vz: 0, spin: 0 })
+    }
+    line(-ROAD_HALF + 0.3, -38, ox - 0.95, -50, 1.2)
+    line(ROAD_HALF - 0.3, -38, ox + 0.95, -50, 1.2)
+    line(ox - 0.95, -51.6, ox - 0.95, -59, 1.6)
+    line(ox + 0.95, -51.6, ox + 0.95, -59, 1.6)
+    const coneMeshes: THREE.InstancedMesh[] = []
+    const coneTpl = this.lib.get('cone')
+    coneTpl?.traverse((o) => {
+      const m = o as THREE.Mesh
+      if (!m.isMesh) return
+      const im = new THREE.InstancedMesh(m.geometry, m.material, cones.length)
+      im.frustumCulled = false
+      coneMeshes.push(im)
+      group.add(im)
+    })
+    // Closed lanes are barricaded at the boom; police stand by the open lane
+    for (let i = 0; i < LANES.length; i++) if (i !== openLane) add('barricade', LANES[i], -60.8, (Math.random() - 0.5) * 0.2, 0.9)
+    add('thulla', ox + 1.5, -58.8, -Math.PI / 2, 1)
+    add('thulla', -(ROAD_HALF - 0.4), -63, -Math.PI * 0.8, 1)
     group.position.z = SPAWN_Z + 20
     this.scene.add(group)
     this.naka = {
@@ -1056,7 +1215,11 @@ export class ThreeRide {
       arm: gate?.getObjectByName('part_arm') ?? null,
       state: 'approach',
       armTarget: 0,
+      openLane,
+      cones,
+      coneMeshes,
     }
+    this.updateCones(0)
     this.meme(NAKA_BANNER, 2500)
     void hapticNotify()
   }
@@ -1070,8 +1233,13 @@ export class ThreeRide {
     const n = this.naka
     if (!n) return
     n.group.position.z += move
-    if (n.arm) n.arm.rotation.z = THREE.MathUtils.lerp(n.arm.rotation.z, n.armTarget, 1 - Math.exp(-4 * dt))
     const gz = this.nakaGateZ()
+    // The boom lifts for each car the police wave through, and for you once you're let go
+    if (n.state === 'approach' || n.state === 'stopping' || n.state === 'waiting') {
+      n.armTarget = this.entities.some((e) => e.active && e.waved && Math.abs(e.root.position.z - gz) < 7) ? 1.35 : 0
+    }
+    if (n.arm) n.arm.rotation.z = THREE.MathUtils.lerp(n.arm.rotation.z, n.armTarget, 1 - Math.exp(-4 * dt))
+    this.updateCones(dt)
 
     if (n.state === 'approach' && this.hasHelmet && gz > -20) {
       this.hasHelmet = false
@@ -1103,8 +1271,50 @@ export class ThreeRide {
     }
     if (n.group.position.z > 90) {
       this.scene.remove(n.group)
+      for (const m of n.coneMeshes) m.dispose()
       this.naka = null
     }
+  }
+
+  private coneMatrix = new THREE.Matrix4()
+  private coneQuat = new THREE.Quaternion()
+  private coneEuler = new THREE.Euler()
+  private coneScale = new THREE.Vector3(1, 1, 1)
+  private conePos = new THREE.Vector3()
+
+  /** Cones are solid-ish: ride into one and it tumbles away (and slows you a little). */
+  private updateCones(dt: number) {
+    const n = this.naka
+    if (!n) return
+    const gz0 = n.group.position.z
+    let i = 0
+    for (const c of n.cones) {
+      const wz = gz0 + c.z
+      if (!c.knocked && Math.abs(wz) < 0.55 && Math.abs(c.x - this.playerX) < 0.5) {
+        c.knocked = 0.001
+        c.vz = -Math.max(3, this.speed * 0.7)
+        c.vx = (c.x - this.playerX >= 0 ? 1 : -1) * (1 + Math.random())
+        c.spin = 6 + Math.random() * 4
+        this.speed *= 0.88
+        this.jolt = Math.max(this.jolt, 0.02)
+        void hapticLight()
+      }
+      if (c.knocked) {
+        c.knocked = Math.min(1, c.knocked + dt * 2.5)
+        c.x += c.vx * dt
+        c.z += c.vz * dt
+        c.vx *= Math.exp(-2.5 * dt)
+        c.vz *= Math.exp(-2.5 * dt)
+      }
+      // Knocked cones end up on their side
+      this.coneEuler.set(c.knocked * Math.PI * 0.5, c.spin * c.knocked * 0.3, 0)
+      this.coneQuat.setFromEuler(this.coneEuler)
+      this.conePos.set(c.x, c.knocked * 0.18, c.z)
+      this.coneMatrix.compose(this.conePos, this.coneQuat, this.coneScale)
+      for (const m of n.coneMeshes) m.setMatrixAt(i, this.coneMatrix)
+      i++
+    }
+    for (const m of n.coneMeshes) m.instanceMatrix.needsUpdate = true
   }
 
   private openGate() {
@@ -1159,12 +1369,17 @@ export class ThreeRide {
     if (this.chasing) return
     this.chasing = true
     this.chaseUntil = this.now + DIFFICULTY.chaseEscapeMs / 1000
-    // Police bike starts behind you (you hear it, see the lights) and closes in
+    // The police bike pulls out from beside the naka, where you can see it,
+    // then chases (visible in your mirrors) and overtakes to stop you
     const e = this.acquire('police', 'police_bike', 'npc', 'mehran', 1)
     if (e) {
       // Not part of normal traffic
       this.entities = this.entities.filter((x) => x !== e)
-      e.root.position.set(this.playerX, 0, 26)
+      const side = this.naka ? LANES[this.naka.openLane] + 1.7 : ROAD_HALF - 0.6
+      const z = this.naka ? Math.min(this.nakaGateZ() - 6, -8) : 26
+      e.root.position.set(side, 0, z)
+      this.policeSpeed = this.naka ? 0 : this.speed
+      this.policeBehind = !this.naka
       if (!this.policeMats.length) this.policeMats = ownMaterials(e.root)
       this.police = e
     }
@@ -1177,19 +1392,27 @@ export class ThreeRide {
     if (!this.chasing) return
     const p = this.police
     if (p) {
-      // Traffic ahead slows the mamay down too
-      const crowded = this.entities.filter((e) => e.cat === 'npc' && e.root.position.z > -40 && e.root.position.z < 0).length
-      // Ride fast and they fall back; slow down and they close in
-      const close = THREE.MathUtils.clamp(1.4 + (BASE_SPEED * 1.25 - this.speed) * 0.3, 0.3, 4) * (crowded > 3 ? 0.5 : 1)
-      p.root.position.z -= close * dt
-      // Pulls up alongside you at the end
-      const sideX = this.playerX + (this.playerX > 0 ? -1.3 : 1.3)
-      p.root.position.x = THREE.MathUtils.lerp(p.root.position.x, p.root.position.z < 6 ? sideX : this.playerX, 1 - Math.exp(-2 * dt))
-      for (const w of p.wheels) w.obj.rotation.x -= ((this.speed + close) / 0.33) * dt
+      const pz = p.root.position.z
+      // Waits until you go past, then gives chase; heavy traffic slows the mamay down too
+      if (pz < -1 && this.policeSpeed < 0.5 && this.speed < 1) {
+        // you're still stopped in front of it: it sits there, lights flashing
+      } else {
+        const crowded = this.entities.filter((e) => e.cat === 'npc' && e.root.position.z > -40 && e.root.position.z < 8).length > 3
+        const top = TUNING.policeTopSpeed * (crowded ? 0.8 : 1)
+        this.policeSpeed = Math.min(top, this.policeSpeed + TUNING.policeAccel * dt)
+      }
+      p.root.position.z += (this.speed - this.policeSpeed) * dt
+      if (p.root.position.z > 2) this.policeBehind = true
+      // Behind you it rides your lane; close up it moves alongside to overtake
+      const sideX = this.playerX + (this.playerX > 0 ? -1.5 : 1.5)
+      const tx = p.root.position.z < 10 ? sideX : this.playerX
+      p.root.position.x = THREE.MathUtils.lerp(p.root.position.x, tx, 1 - Math.exp(-2 * dt))
+      for (const w of p.wheels) w.obj.rotation.x -= (this.policeSpeed / 0.33) * dt
       const red = Math.floor(this.now * 7) % 2 === 0
       for (const m of this.policeMats) m.emissive.setHex(red ? 0x550000 : 0x000a55)
       if (Math.random() < 0.6 * dt) hornSystem.playSiren(this.vol() * 0.5, 0.4)
-      if (p.root.position.z <= -0.5) {
+      // Caught once it has overtaken and pulled in ahead of you
+      if (this.policeBehind && p.root.position.z <= -2.5 && pz > p.root.position.z) {
         this.catchPlayer()
         return
       }

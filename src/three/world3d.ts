@@ -1,6 +1,6 @@
 import * as THREE from 'three'
-import type { ModelLibrary, ModelName } from './models3d'
-import { findWheels } from './models3d'
+import type { ModelLibrary } from './models3d'
+import { Roadside } from './roadside3d'
 
 /** Lane centres in metres: four lanes, all one-way like a GT Road carriageway. */
 export const LANES = [-2.7, -0.9, 0.9, 2.7] as const
@@ -47,11 +47,12 @@ function makeGrassTexture(): THREE.CanvasTexture {
   c.width = 128
   c.height = 128
   const g = c.getContext('2d')!
-  g.fillStyle = '#5b8f3a'
+  // Dusty Potohar scrub: olive grass with dry, sandy patches
+  g.fillStyle = '#6f7a4a'
   g.fillRect(0, 0, 128, 128)
-  for (let i = 0; i < 900; i++) {
+  for (let i = 0; i < 1100; i++) {
     const v = Math.random()
-    g.fillStyle = v < 0.5 ? '#4d7d31' : v < 0.8 ? '#6a9e45' : '#8a7a4a'
+    g.fillStyle = v < 0.45 ? '#5f6b3e' : v < 0.75 ? '#7d8653' : v < 0.93 ? '#8f8461' : '#a39573'
     g.fillRect(Math.random() * 128, Math.random() * 128, 2, 3)
   }
   const t = new THREE.CanvasTexture(c)
@@ -62,11 +63,12 @@ function makeGrassTexture(): THREE.CanvasTexture {
   return t
 }
 
-const HILL_DAY = new THREE.Color(0x6f9a8c)
+const HILL_DAY = new THREE.Color(0x8a9c9a)
 const DAY = {
-  sky: new THREE.Color(0x9fd4f0),
+  // Hazy Punjab sky, never postcard blue
+  sky: new THREE.Color(0xb3c9d6),
   // Same as the sky, so distance fades into the sky instead of a white wall
-  fog: new THREE.Color(0x9fd4f0),
+  fog: new THREE.Color(0xb3c9d6),
   hemi: 1.6,
   sun: 2.2,
 }
@@ -77,7 +79,6 @@ const NIGHT = {
   sun: 0.0,
 }
 
-type Prop = { root: THREE.Object3D; kind: ModelName; side: -1 | 1 }
 
 /** Ground, sky, light, and the stream of roadside dhabas, carts, poles and billboards. */
 export class World3D {
@@ -87,7 +88,7 @@ export class World3D {
   private sun: THREE.DirectionalLight
   private headlight: THREE.SpotLight
   private fog: THREE.Fog
-  private props: Prop[] = []
+  private roadside: Roadside | null = null
   private night = 0 // 0 day … 1 full load-shedding dark
   private nightTarget = 0
   private scene: THREE.Scene
@@ -141,65 +142,9 @@ export class World3D {
   }
 
   /** Build the roadside pool once models are loaded. */
+  /** Poles, bazaars, carts and billboards along the road */
   initProps(lib: ModelLibrary) {
-    const want: [ModelName, number][] = [
-      ['electric_pole', 6],
-      ['chai_dhaba', 4],
-      ['gol_gappay', 3],
-      ['billboard', 3],
-    ]
-    for (const [kind, n] of want) {
-      const tpl = lib.get(kind)
-      if (!tpl) continue
-      for (let i = 0; i < n; i++) {
-        const root = tpl.clone()
-        root.visible = false
-        this.scene.add(root)
-        this.props.push({ root, kind, side: 1 })
-      }
-    }
-    // Lay out the first stretch of road
-    let z = -10
-    while (z > -170) {
-      this.placeNextProp(z)
-      z -= 14 + Math.random() * 12
-    }
-  }
-
-  private placeNextProp(z: number) {
-    const free = this.props.filter((p) => !p.root.visible)
-    if (!free.length) return
-    // Poles line the left; shops, carts and boards either side
-    const p = free[Math.floor(Math.random() * free.length)]!
-    const side: -1 | 1 = p.kind === 'electric_pole' ? -1 : Math.random() < 0.5 ? -1 : 1
-    p.side = side
-    const r = p.root
-    r.visible = true
-    r.rotation.set(0, 0, 0)
-    r.scale.setScalar(1)
-    switch (p.kind) {
-      case 'electric_pole':
-        r.position.set(-(ROAD_HALF + 1.6), 0, z)
-        break
-      case 'chai_dhaba':
-        // Shop front faces the road
-        r.position.set(side * (ROAD_HALF + 5), 0, z)
-        r.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2
-        break
-      case 'gol_gappay':
-        r.position.set(side * (ROAD_HALF + 2.2), 0, z)
-        r.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2
-        for (const w of findWheels(r)) w.rotation.x = Math.random() * 6
-        break
-      case 'billboard':
-        // Board stands angled toward oncoming riders
-        r.position.set(side * (ROAD_HALF + 6), 0, z)
-        r.rotation.y = side < 0 ? -0.35 : Math.PI + 0.35
-        r.scale.setScalar(0.85)
-        break
-      default:
-        r.position.set(side * (ROAD_HALF + 4), 0, z)
-    }
+    this.roadside = new Roadside(this.scene, lib)
   }
 
   setNight(on: boolean) {
@@ -214,15 +159,7 @@ export class World3D {
     this.roadTex.offset.y = (this.roadTex.offset.y + (move / ROAD_LEN) * 40) % 1
     this.grassTex.offset.y = (this.grassTex.offset.y + (move / ROAD_LEN) * 60) % 1
 
-    let farthest = 0
-    for (const p of this.props) {
-      if (!p.root.visible) continue
-      p.root.position.z += move
-      // Recycled once well behind the bike, out of the mirrors' range
-      if (p.root.position.z > 45) p.root.visible = false
-      else farthest = Math.min(farthest, p.root.position.z)
-    }
-    if (farthest > -150) this.placeNextProp(farthest - (14 + Math.random() * 12))
+    this.roadside?.update(move)
 
     // Fade into / out of load shedding
     if (this.night !== this.nightTarget) {

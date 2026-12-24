@@ -15,7 +15,6 @@ import {
   HORN_REACT_BACK,
   HORN_REACT_MOVE,
   LOAD_SHEDDING,
-  NAKA_BANNER,
   NEAR_MISS,
   PETROL_PRICE,
   POLICE_CATCH,
@@ -731,7 +730,7 @@ export class ThreeRide {
     // Quick but not instant: lateral speed eases in so taps make small corrections
     this.steerVel = THREE.MathUtils.lerp(this.steerVel, steerInput * TUNING.steerSpeed, 1 - Math.exp(-TUNING.steerResponse * dt))
     this.playerX = THREE.MathUtils.clamp(this.playerX + this.steerVel * dt, -PLAYER_X_LIMIT, PLAYER_X_LIMIT)
-    this.lean = THREE.MathUtils.lerp(this.lean, (-this.steerVel / TUNING.steerSpeed) * 0.17, 1 - Math.exp(-8 * dt))
+    this.lean = THREE.MathUtils.lerp(this.lean, (-this.steerVel / TUNING.steerSpeed) * 0.11, 1 - Math.exp(-8 * dt))
     this.bump = Math.max(0, this.bump - dt * 0.4)
     this.jolt *= Math.exp(-8 * dt)
     this.shake = Math.max(0, this.shake - dt)
@@ -743,7 +742,7 @@ export class ThreeRide {
       (this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.12 : 0)
     this.bike.rotation.z = this.lean + Math.sin(t * 40) * this.jolt
     // The rider's head stays a bit more level than the bike; the road buzzes more at speed
-    const buzz = Math.max(0, this.speed - 8) * 0.00012
+    const buzz = Math.max(0, this.speed - 8) * 0.00005
     this.camera.rotation.z = -this.lean * 0.35 + (Math.random() - 0.5) * buzz
     this.camera.rotation.x = -0.13 + (Math.random() - 0.5) * buzz
     if (this.steer) {
@@ -775,7 +774,8 @@ export class ThreeRide {
       this.camera.updateProjectionMatrix()
     }
     this.cockpitFx?.setSpeed(this.speed * 3.6, this.now < this.turboUntil, this.fuel < 25)
-    this.overlay.setSpeedLines(this.now < this.turboUntil ? 1 : THREE.MathUtils.clamp((this.speed - 22) / 8, 0, 0.5))
+    // Speed streaks only for the Poyon turbo, and faint
+    this.overlay.setSpeedLines(this.now < this.turboUntil ? 0.45 : 0)
     this.overlay.setSiren(this.chasing ? (Math.floor(this.now * 7) % 2 === 0 ? 'red' : 'blue') : null)
 
     this.hudAcc += dt
@@ -934,7 +934,7 @@ export class ThreeRide {
           if (e.lane !== n.openLane) consider(taperZ, 0.3, e.targetX, 0.3, 0) // cones
         } else if (!e.waved && n.state !== 'open' && n.state !== 'smashed') {
           consider(gateZ + 1.2, 0, e.targetX, 0.3, 0) // stop line at the boom
-          if (ez - e.halfL - (gateZ + 1.2) < 1.5 && e.speed < 0.8) {
+          if (ez - e.halfL - (gateZ + 1.2) < 2.6 && e.speed < 0.8) {
             e.nakaWait += dt
             if (e.nakaWait > 1.1 && !gateBusy && n.state !== 'waiting') {
               e.waved = true
@@ -1035,32 +1035,31 @@ export class ThreeRide {
     switch (type) {
       case 'rickshaw':
         if (b) {
-          b.rotation.z = Math.sin(p * 5.2) * 0.045
-          b.rotation.y = Math.sin(p * 2.1) * 0.02
-          b.position.y = Math.abs(Math.sin(p * 7)) * 0.025
+          b.rotation.z = Math.sin(p * 5.2) * 0.012
+          b.rotation.y = Math.sin(p * 2.1) * 0.005
+          b.position.y = Math.abs(Math.sin(p * 7)) * 0.008
         }
         break
       case 'truck':
         if (b) {
-          b.rotation.z = Math.sin(p * 1.6) * 0.018
-          b.position.y = Math.sin(p * 3.1) * 0.012
+          b.rotation.z = Math.sin(p * 1.6) * 0.006
+          b.position.y = Math.sin(p * 3.1) * 0.005
         }
         break
       case 'donkey': {
         const d = e.parts['part_donkey']
         if (d) {
-          d.position.y = Math.abs(Math.sin(p * 6)) * 0.05
-          d.rotation.x = Math.sin(p * 6) * 0.04
+          d.position.y = Math.abs(Math.sin(p * 6)) * 0.03
+          d.rotation.x = Math.sin(p * 6) * 0.025
         }
-        if (b) b.rotation.z = Math.sin(p * 3) * 0.02
+        if (b) b.rotation.z = Math.sin(p * 3) * 0.008
         break
       }
       case 'onewheel':
         // Wheelie: front up, weaving between lanes
-        r.rotation.x = 0.32 + Math.sin(p * 3.3) * 0.08
+        r.rotation.x = 0.3 + Math.sin(p * 1.3) * 0.03
         r.position.y = 0.15
-        r.rotation.z = Math.sin(p * 2.2) * 0.12
-        e.targetX = LANES[e.lane] + Math.sin(p * 1.4) * 0.5
+        r.rotation.z = Math.sin(p * 1.1) * 0.03
         break
       case 'goat': {
         // Walks across, legs swinging, head bobbing; stops to stare sometimes
@@ -1080,13 +1079,13 @@ export class ThreeRide {
       }
       default:
         if (b) {
-          b.rotation.x = Math.sin(p * 4.3) * 0.008
-          b.position.y = Math.sin(p * 6.7) * 0.01
+          b.rotation.x = Math.sin(p * 4.3) * 0.003
+          b.position.y = Math.sin(p * 6.7) * 0.004
         }
     }
     // Lean into lane changes
     // Gentle body roll into lane changes (a few degrees at most)
-    if (b && type !== 'goat') b.rotation.z += THREE.MathUtils.clamp((e.targetX - r.position.x) * -0.03, -0.05, 0.05)
+    if (b && type !== 'goat') b.rotation.z += THREE.MathUtils.clamp((e.targetX - r.position.x) * -0.015, -0.025, 0.025)
   }
 
   // ================================================================ hits & pickups
@@ -1220,7 +1219,6 @@ export class ThreeRide {
       coneMeshes,
     }
     this.updateCones(0)
-    this.meme(NAKA_BANNER, 2500)
     void hapticNotify()
   }
 

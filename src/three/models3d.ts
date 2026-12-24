@@ -66,7 +66,29 @@ function toLambert(mat: THREE.Material): THREE.Material {
   return out
 }
 
-function prepModel(scene: THREE.Object3D) {
+/**
+ * Real-world paint, not toy colours: pull vertex colours part of the way to
+ * grey and a touch darker. Painted textures (truck art, signs) are left alone.
+ */
+const DESATURATE = 0.32
+const DARKEN = 0.93
+function weather(col: THREE.BufferAttribute) {
+  for (let i = 0; i < col.count; i++) {
+    const r = col.getX(i)
+    const g = col.getY(i)
+    const b = col.getZ(i)
+    const l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    col.setXYZ(
+      i,
+      (r + (l - r) * DESATURATE) * DARKEN,
+      (g + (l - g) * DESATURATE) * DARKEN,
+      (b + (l - b) * DESATURATE) * DARKEN,
+    )
+  }
+  col.needsUpdate = true
+}
+
+function prepModel(scene: THREE.Object3D, realistic: boolean) {
   const cache = new Map<THREE.Material, THREE.Material>()
   const swap = (mat: THREE.Material) => {
     let c = cache.get(mat)
@@ -80,6 +102,8 @@ function prepModel(scene: THREE.Object3D) {
     const mesh = o as THREE.Mesh
     if (!mesh.isMesh) return
     mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material)
+    const col = mesh.geometry.attributes.color as THREE.BufferAttribute | undefined
+    if (realistic && col) weather(col)
     mesh.castShadow = false
     mesh.receiveShadow = false
     mesh.matrixAutoUpdate = true
@@ -96,7 +120,8 @@ export async function loadModels(onProgress?: (done: number, total: number) => v
     MODEL_NAMES.map(async (name) => {
       try {
         const g = await loader.loadAsync(`/assets/models/${name}.glb`)
-        prepModel(g.scene)
+        // The bike's own paint stays factory-fresh (and the garage repaints it)
+        prepModel(g.scene, name !== 'cockpit')
         lib.set(name, g.scene)
       } catch (e) {
         console.warn('[3d] failed to load', name, e)

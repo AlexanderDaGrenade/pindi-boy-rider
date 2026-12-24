@@ -88,6 +88,27 @@ export class Cockpit3D {
     }
   }
 
+  /**
+   * Repaint the bike in the garage colour. The cockpit model's paint is one
+   * vertex colour (linear 0.64, 0, 0); every vertex with it takes the new colour.
+   */
+  static paint(cockpit: THREE.Object3D, hex: number) {
+    const target = new THREE.Color(hex) // linear, like the vertex colours
+    cockpit.traverse((o) => {
+      const mesh = o as THREE.Mesh
+      const col = mesh.isMesh ? (mesh.geometry.attributes.color as THREE.BufferAttribute | undefined) : undefined
+      if (!col) return
+      let changed = false
+      for (let i = 0; i < col.count; i++) {
+        if (Math.abs(col.getX(i) - 0.64) < 0.03 && col.getY(i) < 0.03 && col.getZ(i) < 0.03) {
+          col.setXYZ(i, target.r, target.g, target.b)
+          changed = true
+        }
+      }
+      if (changed) col.needsUpdate = true
+    })
+  }
+
   /** Static dial: everything except the needle and lamp glow. */
   private drawFace() {
     const c = document.createElement('canvas')

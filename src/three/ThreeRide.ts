@@ -212,6 +212,10 @@ export class ThreeRide {
   private milkSlowUntil = 0
   private stallUntil = 0
   private nearMissCd = 0
+  /** Delayed actions on game time (pauses with the game, gone with the run) */
+  private timers: { at: number; fn: () => void }[] = []
+  /** Real-time waits (naka paper check happens while the world is frozen) */
+  private realTimers: number[] = []
   /** What cost each dent, and why the run ended — for tuning */
   private dentLog: string[] = []
   private endReason = ''
@@ -285,6 +289,8 @@ export class ThreeRide {
       this.bike.add(cockpit)
       this.steer = cockpit.getObjectByName('steer') ?? null
       this.cockpitFx = new Cockpit3D(this.bike, this.steer)
+      // Ride the bike chosen in the garage
+      Cockpit3D.paint(cockpit, BIKES[useGameStore.getState().selectedBike].color)
     }
     this.world.initProps(this.lib)
     this.overlay.setStatus('')
@@ -336,7 +342,7 @@ export class ThreeRide {
       gameOver: false, paused: false, speed: BASE_SPEED, playerX: LANES[1], lean: 0, steerVel: 0, brakeHeld: 0, bump: 0, jolt: 0, shake: 0,
       distance: 0, score: 0, bonus: 0, runCoins: 0, fuel: DIFFICULTY.maxFuel, dents: DIFFICULTY.maxDents,
       hasHelmet: false, now: 0, invulnUntil: 0, turboUntil: 0, milkSlowUntil: 0, stallUntil: 0, nearMissCd: 0,
-      dentLog: [], endReason: '', elapsed: 0, spawnAcc: 0, coinAcc: 0, hazAcc: 0, pupAcc: 0, fuelAcc: 25, hudAcc: 0,
+      dentLog: [], endReason: '', timers: [], elapsed: 0, spawnAcc: 0, coinAcc: 0, hazAcc: 0, pupAcc: 0, fuelAcc: 25, hudAcc: 0,
       eidUntil: 0, nextEidAt: DIFFICULTY.eidModeIntervalMs, loadShedUntil: 0, wrongWayWarnUntil: 0,
       chasing: false, chaseUntil: 0,
       nextNakaAt: rand(DIFFICULTY.nakaIntervalMin, DIFFICULTY.nakaIntervalMax),
@@ -630,10 +636,14 @@ export class ThreeRide {
         e.reacting = 0.8
         this.say(e, localize(pick(HORN_REACT_MOVE), this.lang()))
       } else if (roll >= 0.9) {
-        window.setTimeout(() => hornSystem.play(e.type === 'truck' ? 'truck' : 'rickshaw', this.vol()), 220)
+        this.later(0.22, () => hornSystem.play(e.type === 'truck' ? 'truck' : 'rickshaw', this.vol()))
         this.say(e, localize(pick(HORN_REACT_BACK), this.lang()))
       }
     }
+  }
+
+  private later(seconds: number, fn: () => void) {
+    this.timers.push({ at: this.now + seconds, fn })
   }
 
   private say(e: Entity, text: string) {
@@ -664,6 +674,13 @@ export class ThreeRide {
     this.now += dt
     this.elapsed += dt
     const c = this.controls()
+    if (this.timers.length) {
+      const due = this.timers.filter((x) => x.at <= this.now)
+      if (due.length) {
+        this.timers = this.timers.filter((x) => x.at > this.now)
+        for (const x of due) if (!this.gameOver) x.fn()
+      }
+    }
     const bike = BIKES[useGameStore.getState().selectedBike]
 
     // ---- speed
@@ -787,6 +804,11 @@ export class ThreeRide {
       if (e.cat === 'pickup') {
         r.rotation.y += dt * 2.4
         r.position.y = PICKUP_MODEL[e.type as PickupType].y + Math.sin(this.now * 3 + e.phase) * 0.06
+        // Delivery Rider's coin magnet: nearby coins drift into your path
+        const magnet = BIKES[useGameStore.getState().selectedBike].magnetRadius / 30 // 2D px → m
+        if (e.type === 'coin' && magnet > 0 && r.position.z > -12 && r.position.z < 1 && Math.abs(r.position.x - this.playerX) < magnet) {
+          r.position.x = THREE.MathUtils.lerp(r.position.x, this.playerX, 1 - Math.exp(-6 * dt))
+        }
       }
 
       const z = r.position.z
@@ -989,7 +1011,7 @@ export class ThreeRide {
       case 'poyon':
         this.turboUntil = this.now + 5
         this.meme(POYON_OIL)
-        window.setTimeout(() => !this.gameOver && this.meme(POYON_GUM), 5000)
+        this.later(5, () => this.meme(POYON_GUM))
         void hapticMedium()
         break
       case 'fuel':
@@ -1092,6 +1114,17 @@ export class ThreeRide {
     this.scheduleNextNaka()
   }
 
+  /** Pay from this run's coins first, then savings. With `partial`, takes what there is. */
+  private pay(amount: number, partial = false) {
+    const store = useGameStore.getState()
+    if (!partial && this.runCoins + store.totalCoins < amount) return false
+    const fromRun = Math.min(this.runCoins, amount)
+    this.runCoins -= fromRun
+    const rest = Math.min(amount - fromRun, store.totalCoins)
+    if (rest > 0) store.spendCoins(rest)
+    return true
+  }
+
   private resolveNaka(choice: 'papers' | 'chai' | 'run') {
     const n = this.naka
     useGameStore.getState().setScreen('playing')
@@ -1100,12 +1133,17 @@ export class ThreeRide {
     if (choice === 'papers') {
       this.meme('Kaghaz check…', 2500)
       n.state = 'waiting'
-      window.setTimeout(() => this.openGate(), 3000)
+      this.realTimers.push(window.setTimeout(() => this.openGate(), 3000))
     } else if (choice === 'chai') {
-      if (this.runCoins >= 20) this.runCoins -= 20
-      else useGameStore.getState().spendCoins(20)
-      this.meme('Chai pani OK — jao!')
-      this.openGate()
+      if (this.pay(20)) {
+        this.meme('Chai pani OK — jao!')
+        this.openGate()
+      } else {
+        // Can't afford it: the thulla wants your papers instead
+        this.meme('Paisay nahi? Kaghaz dikhao!', 2500)
+        n.state = 'waiting'
+        this.realTimers.push(window.setTimeout(() => this.openGate(), 3000))
+      }
     } else {
       n.state = 'smashed'
       n.armTarget = 1.35
@@ -1171,9 +1209,9 @@ export class ThreeRide {
 
   private catchPlayer() {
     this.meme(CHALAN, 2000)
-    window.setTimeout(() => !this.gameOver && this.meme(POLICE_CATCH, 2000), 900)
-    this.runCoins = Math.max(0, this.runCoins - 50)
-    useGameStore.getState().spendCoins(Math.min(50, useGameStore.getState().totalCoins))
+    this.later(0.9, () => this.meme(POLICE_CATCH, 2000))
+    // Rs.50 chalan: from this run's coins first, then savings, as far as it goes
+    this.pay(50, true)
     this.endChase(false)
     this.invulnUntil = 0
     this.takeDent('police')
@@ -1204,6 +1242,7 @@ export class ThreeRide {
 
   destroy() {
     cancelAnimationFrame(this.raf)
+    for (const id of this.realTimers) window.clearTimeout(id)
     EventBus.off('controls', this.onControls)
     EventBus.off('horn-press', this.onHornPress)
     EventBus.off('pause-request', this.onPause)

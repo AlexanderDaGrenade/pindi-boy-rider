@@ -1019,8 +1019,11 @@ export class GameScene extends Phaser.Scene {
     const lang = useGameStore.getState().settings.language
     this.meme(localize(CHALAN, lang), 2000)
     this.meme(localize(POLICE_CATCH, lang), 2000)
-    this.runCoins = Math.max(0, this.runCoins - 50)
-    useGameStore.getState().spendCoins(Math.min(50, useGameStore.getState().totalCoins))
+    // Rs.50 chalan: from this run's coins first, then savings
+    const fromRun = Math.min(this.runCoins, 50)
+    this.runCoins -= fromRun
+    const rest = Math.min(50 - fromRun, useGameStore.getState().totalCoins)
+    if (rest > 0) useGameStore.getState().spendCoins(rest)
     this.police?.destroy()
     this.police = null
     this.chasing = false
